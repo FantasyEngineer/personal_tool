@@ -4,6 +4,7 @@ mod app;
 mod catalog;
 mod config;
 mod fonts;
+mod ipc;
 mod platform;
 mod tools;
 mod tray;
@@ -14,6 +15,18 @@ fn main() -> eframe::Result<()> {
     // 抓一张全屏存到 %TEMP%，顺手跑一遍剪贴板和 OCR，把结果写进 tb-selftest.txt。
     if std::env::args().any(|a| a == "--selftest") {
         selftest();
+        return Ok(());
+    }
+
+    // 命令行退出：toolbox-rs.exe --quit（给快捷方式 / 脚本用）
+    if std::env::args().any(|a| a == "--quit") {
+        ipc::send("quit");
+        return Ok(());
+    }
+
+    // 单实例：已经有一个在跑，就把主窗口叫出来，然后自己悄悄退出，不新增托盘图标
+    if !ipc::claim() {
+        ipc::send("show");
         return Ok(());
     }
 

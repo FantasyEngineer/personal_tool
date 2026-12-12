@@ -102,6 +102,7 @@ impl App {
         };
         app.restyle(&cc.egui_ctx);
         app.tray = crate::tray::init(&cc.egui_ctx);
+        crate::ipc::set_ctx(&cc.egui_ctx);
 
         // 调试用：TOOLBOX_SHOT=1 启动即拉起截图遮罩
         if std::env::var("TOOLBOX_SHOT").is_ok() {
@@ -703,6 +704,17 @@ impl App {
                 if !self.upd_msg.is_empty() {
                     widgets::hint(ui, &self.upd_msg);
                 }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("退出程序").clicked() {
+                        let _ = self.tray.take();
+                        crate::platform::exit_now(0);
+                    }
+                    widgets::hint(ui, "关窗口只是收进托盘，真要退出点这里");
+                });
             });
         if !open {
             self.show_settings = false;
@@ -750,6 +762,21 @@ impl eframe::App for App {
 impl App {
     /// 托盘、全局热键、提醒轮询、关闭到托盘
     fn shell(&mut self, ctx: &egui::Context) {
+        // 0) 第二个实例发来的命令：把它要的窗口叫出来，或者按它要求退出
+        while let Some(cmd) = crate::ipc::poll() {
+            match cmd.as_str() {
+                "quit" => {
+                    let _ = self.tray.take();
+                    crate::platform::exit_now(0);
+                }
+                "show" => {
+                    crate::platform::show_own_window();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                _ => {}
+            }
+        }
+
         // 1) 托盘 / 全局热键事件：可能一次积压多条，全部消费
         loop {
             let Some(ev) = crate::tray::poll() else { break };

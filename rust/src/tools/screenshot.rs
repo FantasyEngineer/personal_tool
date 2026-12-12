@@ -1,19 +1,49 @@
-//! 截图贴图：全屏遮罩上直接框选，选完出工具条（复制 / 保存 / 贴图 / 识别文字 /
-//! 矩形 / 箭头 / 画笔 / 撤销 / 取色），Esc 取消、Enter 复制。
+//! 截图贴图（对齐原 PyQt 版 CaptureOverlay 的界面）：
+//! 全屏遮罩 → 拖框选区 → 白色圆角工具条（12 个图标按钮 + 调色板 + 线宽）
+//! → 224×254 像素放大镜（HEX/RGB、坐标、网格）→ 顶部深色提示条。
 //!
-//! 流程和原 PyQt 版一致：先最小化主窗口 → 抓整块虚拟屏 → 铺满全屏的无边框置顶窗口
-//! 上做选区 → 确认后自动复制到剪贴板。
+//! 快捷键与原版一致：Enter/Ctrl+C 复制、Ctrl+S 保存、Ctrl+T 贴图、Ctrl+O 识别、
+//! Ctrl+Z / Ctrl+Shift+Z 撤销重做、X 切换 HEX/RGB、C 复制颜色并退出、Esc 取消、
+//! 方向键微调选区（Shift 步进 10）。
 
 use crate::platform::{self, Shot};
 use crate::tools::pin;
 use crate::ui::widgets;
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// 后台抓屏结果（主窗口最小化时 egui 不重绘，所以只能靠静态槽 + 后台线程
-/// 主动 restore 窗口来把结果交回 UI 线程）
-fn pending() -> &'static Mutex<Option<Result<Shot, String>>> {
+// 原版配色
+const BLUE: Color32 = Color32::from_rgb(0x26, 0x84, 0xFF);
+const INK: Color32 = Color32::from_rgb(0x34, 0x40, 0x54);
+const HINT_BG: Color32 = Color32::from_rgb(0x20, 0x2B, 0x3D);
+const PANEL_BORDER: Color32 = Color32::from_rgb(0xD9, 0xE0, 0xEA);
+const SOFT_BORDER: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
+const HOVER_BG: Color32 = Color32::from_rgb(0xED, 0xF4, 0xFF);
+const CHECKED_BG: Color32 = Color32::from_rgb(0xDC, 0xEB, 0xFF);
+const SUBTLE: Color32 = Color32::from_rgb(0x69, 0x73, 0x86);
+
+const PALETTE: [Color32; 6] = [
+    Color32::from_rgb(0xF4, 0x43, 0x36),
+    Color32::from_rgb(0xFF, 0xB0, 0x20),
+    Color32::from_rgb(0x27, 0xAE, 0x60),
+    Color32::from_rgb(0x26, 0x84, 0xFF),
+    Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    Color32::from_rgb(0x20, 0x2B, 0x3D),
+];
+const WIDTHS: [f32; 3] = [2.0, 4.0, 6.0];
+
+const LOUPE_SRC: i32 = 15;
+const LOUPE_ZOOM: f32 = 10.0;
+const LOUPE_W: f32 = 224.0;
+const LOUPE_H: f32 = 254.0;
+
+fn cover_tick() -> &'static Mutex<u32> {
+    static T: OnceLock<Mutex<u32>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(0))
+}
+
+fn shot_slot() -> &'static Mutex<Option<Result<Shot, String>>> {
     static SLOT: OnceLock<Mutex<Option<Result<Shot, String>>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
 }
@@ -23,66 +53,79 @@ fn ocr_slot() -> &'static Mutex<Option<String>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-const PALETTE: [Color32; 5] = [
-    Color32::from_rgb(0xe5, 0x39, 0x35),
-    Color32::from_rgb(0xff, 0xb3, 0x00),
-    Color32::from_rgb(0x43, 0xa0, 0x47),
-    Color32::from_rgb(0x1e, 0x88, 0xe5),
-    Color32::WHITE,
-];
-
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
-    None,
+    Select,
     Rect,
     Arrow,
-    Brush,
+    Pen,
+    Text,
 }
 
 impl Tool {
-    fn label(self) -> &'static str {
-        match self {
-            Tool::None => "框选",
-            Tool::Rect => "矩形",
-            Tool::Arrow => "箭头",
-            Tool::Brush => "画笔",
-        }
+    fn need_palette(self) -> bool {
+        self != Tool::Select
     }
 }
 
+#[derive(Clone)]
 struct Anno {
     tool: Tool,
     pts: Vec<Pos2>,
     color: Color32,
+    width: f32,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    None,
+    New(Pos2),
+    Move(Pos2, Rect),
+    Resize(usize, Pos2, Rect),
+    Draw,
+}
+
+enum Msg {
+    Shot(Shot),
+    ShotErr(String),
+    Ocr(String),
 }
 
 pub struct ShotTool {
     shot: Option<Shot>,
     tex: Option<egui::TextureHandle>,
     ver: u64,
-    /// 选区（图像像素坐标）
-    sel: Option<(i32, i32, i32, i32)>,
-    drag_from: Option<Pos2>,
+
+    live: bool,
+    busy: bool,
+    /// true=抓完就弹遮罩（区域截图）；false=只回主页预览（长截图）
+    want_overlay: bool,
+
+    sel: Option<Rect>,
     tool: Tool,
     color: Color32,
+    width: f32,
     annos: Vec<Anno>,
+    redo: Vec<Anno>,
     cur: Option<Anno>,
+    drag: Drag,
+    editing: Option<(Pos2, String)>,
+    show_rgb: bool,
+    ocr_status: Option<String>,
+    ocr_busy: bool,
+    bar_cur: Rect,
+    covered: bool,
+    cover_tries: u8,
 
     last: Option<Shot>,
     last_tex: Option<egui::TextureHandle>,
-    ocr_text: String,
-    ocr_src: String,
+    page_ocr: String,
 
     msg: String,
     msg_ok: bool,
-    /// 抓完屏后是否要弹全屏遮罩
-    expect_overlay: bool,
-    /// 本次抓屏的目标：true=弹遮罩框选，false=只回主页预览（长截图）
-    mode_overlay: bool,
-    focus_sent: bool,
-    prev_size: Option<egui::Vec2>,
+    prev_size: Option<Vec2>,
     autostarted: bool,
-    busy: bool,
     steps: usize,
     notches: i32,
 }
@@ -93,24 +136,31 @@ impl Default for ShotTool {
             shot: None,
             tex: None,
             ver: 0,
+            live: false,
+            busy: false,
+            want_overlay: false,
             sel: None,
-            drag_from: None,
-            tool: Tool::None,
+            tool: Tool::Select,
             color: PALETTE[0],
+            width: 2.0,
             annos: Vec::new(),
+            redo: Vec::new(),
             cur: None,
+            drag: Drag::None,
+            editing: None,
+            show_rgb: false,
+            ocr_status: None,
+            ocr_busy: false,
+            bar_cur: Rect::NOTHING,
+            covered: false,
+            cover_tries: 0,
             last: None,
             last_tex: None,
-            ocr_text: String::new(),
-            ocr_src: String::new(),
-            msg: "点「开始截图」：屏幕会变暗，按住左键拖出选区，Enter 复制、Esc 取消".to_owned(),
+            page_ocr: String::new(),
+            msg: "点「开始截图」：屏幕变暗后拖框选区，Enter 复制、Esc 取消".to_owned(),
             msg_ok: true,
-            expect_overlay: false,
-            mode_overlay: false,
-            focus_sent: false,
             prev_size: None,
             autostarted: false,
-            busy: false,
             steps: 10,
             notches: -3,
         }
@@ -118,9 +168,10 @@ impl Default for ShotTool {
 }
 
 impl ShotTool {
+    // ---------------- 抓屏 ----------------
+
     fn poll(&mut self, ctx: &egui::Context) {
-        let got = pending().lock().unwrap().take();
-        if let Some(res) = got {
+        if let Some(res) = shot_slot().lock().unwrap().take() {
             self.busy = false;
             match res {
                 Ok(shot) => {
@@ -129,14 +180,16 @@ impl ShotTool {
                     self.tex = None;
                     self.sel = None;
                     self.annos.clear();
+                    self.redo.clear();
                     self.cur = None;
-                    self.expect_overlay = self.mode_overlay;
-                    if self.mode_overlay {
-                        self.cover(ctx);
-                    }
+                    self.ocr_status = None;
+                    self.editing = None;
                     self.ver += 1;
-                    self.msg = if self.mode_overlay {
-                        format!("{w} × {h}，拖出选区后 Enter 复制、Esc 取消")
+                    self.live = self.want_overlay;
+                    self.covered = false;
+                    self.cover_tries = 0;
+                    self.msg = if self.want_overlay {
+                        format!("{w} × {h}")
                     } else {
                         format!("长截图完成：{w} × {h}")
                     };
@@ -145,84 +198,153 @@ impl ShotTool {
                 Err(e) => {
                     self.msg = e;
                     self.msg_ok = false;
+                    self.live = false;
                 }
             }
             ctx.request_repaint();
         }
         if let Some(text) = ocr_slot().lock().unwrap().take() {
-            self.ocr_text = text;
-            self.ocr_src = "来自截图选区".to_owned();
-            self.busy = false;
+            self.ocr_busy = false;
+            let n = text.chars().count();
+            self.page_ocr = text.clone();
+            if text.starts_with("识别失败") {
+                self.ocr_status = Some(text);
+                self.msg_ok = false;
+            } else {
+                ctx.copy_text(text.clone());
+                self.ocr_status = Some(format!("识别到 {n} 个字符 · 已复制到剪贴板 · Esc 返回调整"));
+                self.msg_ok = true;
+            }
             ctx.request_repaint();
         }
     }
 
-    /// 开始区域截图：主窗口最小化 → 后台抓屏 → 断言恢复窗口把结果交回 UI
     fn start_capture(&mut self, ctx: &egui::Context) {
         self.busy = true;
-        self.mode_overlay = true;
+        self.want_overlay = true;
         if self.prev_size.is_none() {
             self.prev_size = Some(ctx.screen_rect().size());
         }
         self.msg = "正在抓屏…".to_owned();
-        self.msg_ok = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(320));
             let res = platform::capture_full();
-            *pending().lock().unwrap() = Some(res);
+            *shot_slot().lock().unwrap() = Some(res);
             std::thread::sleep(Duration::from_millis(60));
             platform::restore_own_window();
         });
     }
 
-    fn finish(&mut self, ctx: &egui::Context, action: &str) {
+    fn start_scroll(&mut self, ctx: &egui::Context) {
+        let Some((sx, sy, sw, sh)) = self.sel_px() else {
+            self.msg = "先截一次图并框出要长截的区域，再回来点开始".to_owned();
+            self.msg_ok = false;
+            return;
+        };
+        let (vx, vy, _, _) = platform::virtual_rect();
+        let rect = (vx + sx, vy + sy, sw, sh);
+        let steps = self.steps.clamp(1, 60);
+        let notches = self.notches;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        self.msg = "3 秒后开始：请把鼠标移到要长截的窗口内容上".to_owned();
+        self.msg_ok = true;
+        self.busy = true;
+        self.want_overlay = false;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let res = platform::capture_scrolling(rect, steps, notches, |_, _| {});
+            *shot_slot().lock().unwrap() = Some(res);
+            std::thread::sleep(Duration::from_millis(60));
+            platform::restore_own_window();
+        });
+    }
+
+    /// 把主窗口撑成整屏无边框置顶（窗口刚恢复时命令可能被丢掉，所以每帧自校正）
+    fn cover(&mut self, ctx: &egui::Context) {
+        // 窗口还在最小化时发窗口命令会被随后的恢复动作覆盖，先等它可见。
+        if let Some((x, _, _, _)) = platform::own_window_rect() {
+            if x <= -30000 {
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let (vx, vy, vw, vh) = platform::virtual_rect();
+        // 比屏幕少 1px：整块贴满显示器会让窗口进入系统"全屏直通"，
+        // 此时窗口合成被绕过，截图/录屏都会拿到旧帧，露 1px 边即可避开。
+        let want = egui::vec2(vw as f32 / ppp - 1.0, vh as f32 / ppp - 1.0);
+        let off = (ctx.screen_rect().size() - want).length() > 3.0;
+        if !self.covered || off {
+            if self.cover_tries < 4 {
+                self.cover_tries += 1;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    vx as f32, vy as f32,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+            }
+            ctx.request_repaint();
+        } else {
+            self.covered = true;
+        }
+    }
+    fn close_overlay(&mut self, ctx: &egui::Context, action: &str) {
         if action != "已取消截图" {
             self.remember();
         }
-        self.expect_overlay = false;
-        self.mode_overlay = false;
-        self.drag_from = None;
+        self.live = false;
+        self.drag = Drag::None;
         self.cur = None;
-        self.tool = Tool::None;
+        self.editing = None;
+        self.ocr_status = None;
+        self.ocr_busy = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         let back = self.prev_size.unwrap_or(egui::vec2(1000.0, 720.0));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(120.0, 90.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(back));
-        self.prev_size = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.covered = false;
+        self.cover_tries = 0;
+        self.prev_size = None;
         self.msg = action.to_owned();
         self.msg_ok = true;
     }
 
-    /// 把主窗口撑成整屏无边框置顶，用来铺遮罩。
-    /// 每帧都调：窗口尺寸没对齐就再发一次命令（窗口刚恢复时命令可能被丢掉）。
-    fn cover(&mut self, ctx: &egui::Context) {
-        let ppp = ctx.pixels_per_point().max(0.5);
-        let (_, _, vw, vh) = platform::virtual_rect();
-        let want = egui::vec2(vw as f32 / ppp, vh as f32 / ppp);
-        let cur = ctx.screen_rect().size();
-        if (cur - want).length() > 3.0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                egui::WindowLevel::AlwaysOnTop,
-            ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(0.0, 0.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
-            ctx.request_repaint();
+    fn remember(&mut self) {
+        if let Some(img) = self.compose() {
+            self.last_tex = None;
+            self.last = Some(img);
         }
     }
 
-    /// 选区 + 标注烘焙成最终图
+    // ---------------- 合成 ----------------
+
+    fn sel_px(&self) -> Option<(i32, i32, i32, i32)> {
+        let sel = self.sel?;
+        let ppp = 1.0;
+        let x = (sel.min.x * ppp).round() as i32;
+        let y = (sel.min.y * ppp).round() as i32;
+        let w = (sel.width() * ppp).round() as i32;
+        let h = (sel.height() * ppp).round() as i32;
+        if w < 4 || h < 4 {
+            return None;
+        }
+        Some((x, y, w, h))
+    }
+
     fn compose(&self) -> Option<Shot> {
         let shot = self.shot.as_ref()?;
         let (x, y, w, h) = self
-            .sel
-            .filter(|(_, _, w, h)| *w > 2 && *h > 2)
+            .sel_px()
             .unwrap_or((0, 0, shot.w as i32, shot.h as i32));
         let mut out = shot.crop(x, y, w, h);
         for a in &self.annos {
-            draw_anno(&mut out, a, (x, y));
+            draw_anno(&mut out, a, (x as f32, y as f32), 1.0);
         }
         Some(out)
     }
@@ -231,6 +353,20 @@ impl ShotTool {
         let s = self.compose()?;
         let buf = image::RgbaImage::from_raw(s.w as u32, s.h as u32, s.px.clone())?;
         Some(image::DynamicImage::ImageRgba8(buf))
+    }
+
+    fn do_copy(&mut self) {
+        let Some(img) = self.compose() else { return };
+        match platform::copy_shot(&img) {
+            Ok(()) => {
+                self.msg = format!("已复制 {} × {} 到剪贴板", img.w, img.h);
+                self.msg_ok = true;
+            }
+            Err(e) => {
+                self.msg = e;
+                self.msg_ok = false;
+            }
+        }
     }
 
     fn do_save(&mut self) {
@@ -254,81 +390,36 @@ impl ShotTool {
         }
     }
 
-    fn do_copy(&mut self) {
-        let Some(img) = self.compose() else { return };
-        match platform::copy_shot(&img) {
-            Ok(()) => {
-                self.msg = format!("已复制 {} × {} 到剪贴板", img.w, img.h);
-                self.msg_ok = true;
-            }
-            Err(e) => {
-                self.msg = e;
-                self.msg_ok = false;
-            }
-        }
-    }
-
     fn do_pin(&mut self, ctx: &egui::Context) {
         let Some(img) = self.to_image() else { return };
-        pin::request(ctx, "贴图".to_owned(), &img);
-        self.msg = "已贴到桌面最上层（双击关闭）".to_owned();
-        self.msg_ok = true;
+        pin::request(ctx, "桌面贴图".to_owned(), &img);
     }
 
-    fn do_ocr(&mut self, _ctx: &egui::Context) {
+    fn do_ocr(&mut self) {
         let Some(img) = self.compose() else { return };
-        self.ocr_text = "识别中…".to_owned();
         let png = match platform::encode_png(&img) {
             Ok(p) => p,
             Err(e) => {
-                self.ocr_text = format!("编码失败：{e}");
+                self.ocr_status = Some(format!("编码失败：{e}"));
                 return;
             }
         };
-        self.busy = true;
+        self.ocr_busy = true;
+        self.ocr_status = Some("正在识别所选区域文字… · Esc 取消".to_owned());
         std::thread::spawn(move || {
             let text =
                 platform::ocr_png(&png, "zh-Hans").unwrap_or_else(|e| format!("识别失败：{e}"));
             *ocr_slot().lock().unwrap() = Some(text);
-            std::thread::sleep(Duration::from_millis(50));
-            platform::restore_own_window();
-        });
-    }
-
-    fn start_scroll(&mut self, ctx: &egui::Context) {
-        let Some((sx, sy, sw, sh)) = self.sel else {
-            self.msg = "先「开始截图」框出要长截的区域（或框完点保存再取消），再回来开始滚动".to_owned();
-            self.msg_ok = false;
-            return;
-        };
-        let (vx, vy, _, _) = platform::virtual_rect();
-        let rect = (vx + sx, vy + sy, sw, sh);
-        let steps = self.steps.clamp(1, 60);
-        let notches = self.notches;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        self.msg = "3 秒后开始：请把鼠标移到要长截的窗口内容上".to_owned();
-        self.msg_ok = true;
-        self.busy = true;
-        self.expect_overlay = false;
-
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
-            let res = platform::capture_scrolling(rect, steps, notches, |_, _| {});
-            *pending().lock().unwrap() = Some(res);
-            std::thread::sleep(Duration::from_millis(60));
-            platform::restore_own_window();
         });
     }
 
     // ---------------- 遮罩层 ----------------
 
     fn overlay(&mut self, ctx: &egui::Context) {
-        let Some(shot) = self.shot.take() else { return };
         self.cover(ctx);
+        let Some(shot) = self.shot.take() else { return };
         let ppp = ctx.pixels_per_point().max(0.5);
         let screen = ctx.screen_rect();
-        ctx.request_repaint();
-
         if self.tex.is_none() {
             self.tex = Some(ctx.load_texture(
                 format!("shot-overlay-{}", self.ver),
@@ -337,334 +428,712 @@ impl ShotTool {
             ));
         }
         let tex_id = self.tex.as_ref().map(|t| t.id());
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
-        let mut close = false;
+        let bar = self.bar_rect(screen);
+        self.bar_cur = bar;
+        let bar_hit = if bar == Rect::NOTHING { bar } else { bar.expand(4.0) };
         let mut action: Option<&'static str> = None;
+        let mut close = false;
 
         egui::Area::new(egui::Id::new("shot-overlay"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
-                let (rect, resp) =
-                    ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                let painter = ui.painter_at(rect);
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                let p = ui.painter_at(rect);
                 let octx = ui.ctx().clone();
+                let pointer = octx.input(|i| i.pointer.hover_pos());
+                let over_bar = pointer.map(|q| bar_hit.contains(q)).unwrap_or(false);
 
-                        if let Some(tid) = tex_id {
-                            painter.image(
-                                tid,
-                                rect,
-                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                // 底图 + 压暗（原版 alpha 105）
+                if let Some(tid) = tex_id {
+                    p.image(
+                        tid,
+                        rect,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let dim = Color32::from_black_alpha(105);
+                match self.sel {
+                    Some(sel) => {
+                        for hole in [
+                            Rect::from_min_max(rect.min, egui::pos2(rect.max.x, sel.min.y)),
+                            Rect::from_min_max(egui::pos2(rect.min.x, sel.max.y), rect.max),
+                            Rect::from_min_max(
+                                egui::pos2(rect.min.x, sel.min.y),
+                                egui::pos2(sel.min.x, sel.max.y),
+                            ),
+                            Rect::from_min_max(
+                                egui::pos2(sel.max.x, sel.min.y),
+                                egui::pos2(rect.max.x, sel.max.y),
+                            ),
+                        ] {
+                            p.rect_filled(hole, 0.0, dim);
                         }
+                    }
+                    None => { p.rect_filled(rect, 0.0, dim); }
+                }
 
-                        let to_px = |p: Pos2| -> Pos2 {
-                            let v = p - rect.min;
-                            egui::pos2(
-                                (v.x * ppp).clamp(0.0, shot.w as f32),
-                                (v.y * ppp).clamp(0.0, shot.h as f32),
-                            )
-                        };
+                // 标注（限制在选区内）
+                let pa = match self.sel {
+                    Some(sel) => p.with_clip_rect(sel),
+                    None => p.clone(),
+                };
+                for a in &self.annos {
+                    paint_anno(&pa, a);
+                }
+                if let Some(a) = &self.cur {
+                    paint_anno(&pa, a);
+                }
+                if let Some((pos, text)) = &self.editing {
+                    p.text(
+                        *pos,
+                        egui::Align2::LEFT_BOTTOM,
+                        if text.is_empty() { "输入文字…" } else { text },
+                        egui::FontId::proportional(16.0),
+                        self.color,
+                    );
+                }
 
-                        // 拖拽：没选工具时是框选，选了工具就在选区里画标注
-                        let pointer = octx.input(|i| i.pointer.hover_pos());
-                        if resp.drag_started() {
-                            if let Some(p) = resp.interact_pointer_pos() {
-                                let px = to_px(p);
-                                if self.tool == Tool::None {
-                                    self.drag_from = Some(px);
-                                    self.sel = Some((px.x as i32, px.y as i32, 0, 0));
-                                    self.annos.clear();
-                                } else if let Some(s) = self.sel {
-                                    if inside(px, s) {
-                                        self.cur = Some(Anno {
-                                            tool: self.tool,
-                                            pts: vec![px],
-                                            color: self.color,
-                                        });
-                                    }
-                                }
-                            }
+                // 选区边框 + 8 个手柄
+                if let Some(sel) = self.sel {
+                    p.rect_stroke(sel, 0.0, Stroke::new(1.0_f32, BLUE));
+                    if self.tool == Tool::Select && !self.ocr_busy {
+                        for (_, pt) in handles(sel) {
+                            let hr = Rect::from_center_size(pt, egui::vec2(6.0, 6.0));
+                            p.rect_filled(hr, 0.0, Color32::WHITE);
+                            p.rect_stroke(hr, 0.0, Stroke::new(1.0_f32, BLUE));
                         }
-                        if resp.dragged() {
-                            if let Some(p) = resp.interact_pointer_pos() {
-                                let px = to_px(p);
-                                if let Some(from) = self.drag_from {
-                                    let x = from.x.min(px.x) as i32;
-                                    let y = from.y.min(px.y) as i32;
-                                    let w = (from.x - px.x).abs() as i32;
-                                    let h = (from.y - px.y).abs() as i32;
-                                    self.sel = Some((x, y, w, h));
-                                } else if let Some(cur) = self.cur.as_mut() {
-                                    cur.pts.push(px);
-                                }
-                            }
-                        }
-                        if resp.drag_stopped() {
-                            self.drag_from = None;
-                            if let Some(cur) = self.cur.take() {
-                                if cur.pts.len() > 1 || cur.tool == Tool::Rect {
-                                    self.annos.push(cur);
-                                }
-                            }
-                            if let Some((_, _, w, h)) = self.sel {
-                                if w < 4 || h < 4 {
-                                    self.sel = None;
-                                }
-                            }
-                        }
+                    }
+                }
 
-                        // 选区外的压暗 + 边框 + 尺寸
-                        let sel_rect = self.sel.map(|(x, y, w, h)| {
-                            Rect::from_min_size(
-                                rect.min + egui::vec2(x as f32 / ppp, y as f32 / ppp),
-                                egui::vec2(w as f32 / ppp, h as f32 / ppp),
-                            )
-                        });
-                        let dim = Color32::from_black_alpha(120);
-                        match sel_rect {
-                            Some(r) => {
-                                painter.rect_filled(
-                                    Rect::from_min_max(rect.min, egui::pos2(rect.max.x, r.min.y)),
-                                    0.0,
-                                    dim,
-                                );
-                                painter.rect_filled(
-                                    Rect::from_min_max(egui::pos2(rect.min.x, r.max.y), rect.max),
-                                    0.0,
-                                    dim,
-                                );
-                                painter.rect_filled(
-                                    Rect::from_min_max(
-                                        egui::pos2(rect.min.x, r.min.y),
-                                        egui::pos2(r.min.x, r.max.y),
-                                    ),
-                                    0.0,
-                                    dim,
-                                );
-                                painter.rect_filled(
-                                    Rect::from_min_max(
-                                        egui::pos2(r.max.x, r.min.y),
-                                        egui::pos2(rect.max.x, r.max.y),
-                                    ),
-                                    0.0,
-                                    dim,
-                                );
-                                painter.rect_stroke(
-                                    r,
-                                    0.0,
-                                    Stroke::new(1.0, Color32::from_rgb(0x1e, 0x88, 0xe5)),
-                                );
-                                if let Some((_, _, w, h)) = self.sel {
-                                    let label = format!("{w} × {h}");
-                                    let lp = egui::pos2(r.min.x + 4.0, (r.min.y - 18.0).max(rect.min.y));
-                                    painter.text(
-                                        lp,
-                                        egui::Align2::LEFT_TOP,
-                                        label,
-                                        egui::FontId::monospace(13.0),
-                                        Color32::from_rgb(0xff, 0xc1, 0x07),
-                                    );
-                                }
-                            }
-                            None => {
-                                painter.rect_filled(rect, 0.0, dim);
-                            }
-                        }
+                // 顶部提示条
+                let hint = match &self.ocr_status {
+                    Some(s) => s.clone(),
+                    None if self.ocr_busy => "正在识别所选区域文字 · Esc 取消".to_owned(),
+                    None => match self.sel {
+                        Some(sel) => format!(
+                            "{} × {} px · 拖动调整 · Enter 复制 · Ctrl+O 识别文字 · Ctrl+T 贴图",
+                            (sel.width() * ppp).round(),
+                            (sel.height() * ppp).round()
+                        ),
+                        None => "拖动框选 · C 复制颜色 · X 切换 · Esc 取消".to_owned(),
+                    },
+                };
+                let font = egui::FontId::proportional(13.0);
+                let tw = p
+                    .layout_no_wrap(hint.clone(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                let hint_rect = Rect::from_min_size(
+                    egui::pos2(rect.min.x + 16.0, rect.min.y + 16.0),
+                    egui::vec2(tw + 24.0, 30.0),
+                );
+                p.rect_filled(hint_rect, 0.0, HINT_BG);
+                p.text(
+                    hint_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    hint,
+                    font,
+                    Color32::WHITE,
+                );
 
-                        // 已画的标注
-                        for a in &self.annos {
-                            paint_anno(&painter, a, rect.min, ppp);
+                // 放大镜（工具条盖住时不画）
+                if !self.ocr_busy && self.tool == Tool::Select && !over_bar {
+                    if let Some(q) = pointer {
+                        if rect.contains(q) {
+                            self.paint_loupe(&p, &shot, &screen, q);
                         }
-                        if let Some(a) = &self.cur {
-                            paint_anno(&painter, a, rect.min, ppp);
-                        }
+                    }
+                }
 
-                        // 放大镜 + 取色
-                        if let Some(p) = pointer {
-                            if rect.contains(p) {
-                                let px = to_px(p);
-                                let (ix, iy) = (px.x as i32, px.y as i32);
-                                let rgb = sample(&shot, ix, iy);
-                                let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-                                let box_size = 96.0;
-                                let off = egui::vec2(18.0, 18.0);
-                                let mut bp = p + off;
-                                if bp.x + box_size > rect.max.x {
-                                    bp.x = p.x - box_size - 18.0;
-                                }
-                                if bp.y + box_size + 20.0 > rect.max.y {
-                                    bp.y = p.y - box_size - 38.0;
-                                }
-                                let br = Rect::from_min_size(bp, egui::vec2(box_size, box_size + 20.0));
-                                painter.rect_filled(br, 3.0, Color32::from_black_alpha(210));
-                                painter.rect_stroke(
-                                    br,
-                                    3.0,
-                                    Stroke::new(1.0, Color32::from_gray(90)),
-                                );
-                                // 9×9 像素放大成 96×96
-                                let cell = box_size / 9.0;
-                                for dy in -4..=4 {
-                                    for dx in -4..=4 {
-                                        let c = sample(&shot, ix + dx, iy + dy);
-                                        let cell_rect = Rect::from_min_size(
-                                            bp + egui::vec2((dx + 4) as f32 * cell, (dy + 4) as f32 * cell),
-                                            egui::vec2(cell, cell),
-                                        );
-                                        painter.rect_filled(
-                                            cell_rect,
-                                            0.0,
-                                            Color32::from_rgb(c[0], c[1], c[2]),
-                                        );
-                                    }
-                                }
-                                painter.rect_stroke(
-                                    Rect::from_min_size(
-                                        bp + egui::vec2(4.0 * cell, 4.0 * cell),
-                                        egui::vec2(cell, cell),
-                                    ),
-                                    0.0,
-                                    Stroke::new(1.0, Color32::WHITE),
-                                );
-                                painter.text(
-                                    bp + egui::vec2(4.0, box_size + 3.0),
-                                    egui::Align2::LEFT_TOP,
-                                    format!("{hex}  ({},{},{})", rgb[0], rgb[1], rgb[2]),
-                                    egui::FontId::monospace(11.0),
-                                    Color32::from_rgb(0xdd, 0xdd, 0xdd),
-                                );
-                                if octx.input(|i| i.key_pressed(egui::Key::C)) {
-                                    octx.copy_text(hex);
-                                }
-                            }
-                        }
+                // 工具条
+                if let Some(sel) = self.sel {
+                    action = self.toolbar(ui, &p, bar, sel);
+                }
 
-                        // 键盘
-                        if octx.input(|i| i.viewport().close_requested()) {
-                            close = true;
-                        }
-                        let (esc, enter) = octx.input(|i| {
-                            (
-                                i.key_pressed(egui::Key::Escape),
-                                i.key_pressed(egui::Key::Enter),
-                            )
-                        });
-                        if esc {
-                            action = Some("已取消截图");
-                        }
-                        if enter && self.sel.is_some() {
-                            action = Some("copied");
-                        }
+                // 右键：有选区先清选区，没选区直接关
+                if resp.secondary_clicked() && !over_bar {
+                    if self.sel.is_some() {
+                        self.sel = None;
+                        self.annos.clear();
+                        self.redo.clear();
+                        self.ocr_status = None;
+                        self.tool = Tool::Select;
+                    } else {
+                        close = true;
+                    }
+                }
 
-                        // 工具条
-                        if let Some(r) = sel_rect {
-                            let bar_size = egui::vec2(392.0, 44.0);
-                            let mut bp = egui::pos2(
-                                r.min.x,
-                                (r.max.y + 8.0).min(rect.max.y - bar_size.y - 4.0),
-                            );
-                            bp.x = bp.x.min(rect.max.x - bar_size.x - 4.0).max(rect.min.x + 4.0);
-                            egui::Area::new(egui::Id::new("shot-bar"))
-                                .order(egui::Order::Foreground)
-                                .fixed_pos(bp)
-                                .show(&octx, |ui| {
-                                    egui::Frame::popup(ui.style())
-                                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                if ui.button("复制").on_hover_text("Enter").clicked() {
-                                                    action = Some("copied");
-                                                }
-                                                if ui.button("保存").clicked() {
-                                                    action = Some("saved");
-                                                }
-                                                if ui.button("贴图").clicked() {
-                                                    action = Some("pinned");
-                                                }
-                                                if ui.button("识别文字").clicked() {
-                                                    action = Some("ocr");
-                                                }
-                                                ui.separator();
-                                                for t in [Tool::Rect, Tool::Arrow, Tool::Brush] {
-                                                    if ui
-                                                        .selectable_label(self.tool == t, t.label())
-                                                        .clicked()
-                                                    {
-                                                        self.tool =
-                                                            if self.tool == t { Tool::None } else { t };
-                                                    }
-                                                }
-                                                ui.separator();
-                                                for c in PALETTE {
-                                                    let (r2, p2) = ui.allocate_exact_size(
-                                                        egui::vec2(16.0, 16.0),
-                                                        Sense::click(),
-                                                    );
-                                                    ui.painter().rect_filled(r2, 3.0, c);
-                                                    if p2.clicked() {
-                                                        self.color = c;
-                                                    }
-                                                    if self.color == c {
-                                                        ui.painter().rect_stroke(
-                                                            r2,
-                                                            3.0,
-                                                            Stroke::new(1.0, Color32::WHITE),
-                                                        );
-                                                    }
-                                                }
-                                                if ui.button("撤销").clicked() {
-                                                    self.annos.pop();
-                                                }
-                                                if ui.button("取消").clicked() {
-                                                    action = Some("已取消截图");
-                                                }
-                                            });
-                                        });
-                                });
-                        }
+                // ---- 鼠标 ----
+                let hit_px = pointer.map(|q| to_shot(p_to_px(q, ppp), &shot, ppp));
+                if resp.drag_started() && !over_bar {
+                    if let Some(q) = resp.interact_pointer_pos() {
+                        self.begin_drag(q, hit_px);
+                    }
+                }
+                if resp.dragged() && !over_bar {
+                    if let Some(q) = resp.interact_pointer_pos() {
+                        self.update_drag(q, &screen);
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.end_drag();
+                }
+
+                // ---- 键盘 ----
+                action = action.or_else(|| self.keys(&octx));
+                if octx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    match &self.editing {
+                        Some(_) => self.editing = None,
+                        None if self.ocr_status.take().is_some() => {}
+                        None => close = true,
+                    }
+                }
+                if octx.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
             });
 
-        // 遮罩关掉之后统一收尾
         self.shot = Some(shot);
+
         if let Some(act) = action {
             match act {
-                "copied" => {
+                "copy" => {
                     self.do_copy();
                     let m = self.msg.clone();
-                    self.finish(ctx, &m);
+                    self.close_overlay(ctx, &m);
                 }
-                "saved" => {
+                "save" => {
                     self.do_save();
-                    self.do_copy();
                     let m = self.msg.clone();
-                    self.finish(ctx, &m);
+                    self.close_overlay(ctx, &m);
                 }
-                "pinned" => {
+                "pin" => {
                     self.do_pin(ctx);
-                    self.finish(ctx, "已贴到桌面最上层（双击关闭）");
+                    self.close_overlay(ctx, "已贴到桌面最上层（双击关闭）");
                 }
-                "ocr" => {
-                    self.do_ocr(ctx);
-                    self.finish(ctx, "正在识别选区文字…");
-                }
-                other => {
-                    self.finish(ctx, other);
-                }
+                "ocr" => self.do_ocr(),
+                other => self.close_overlay(ctx, other),
             }
         } else if close {
-            self.finish(ctx, "已取消截图");
+            self.close_overlay(ctx, "已取消截图");
         }
+    }
+
+    fn begin_drag(&mut self, q: Pos2, hit_px: Option<Pos2>) {
+        let _ = hit_px;
+        // 点在工具条上：交给按钮，不动选区
+        if self.bar_cur != Rect::NOTHING && self.bar_cur.expand(4.0).contains(q) {
+            return;
+        }
+        // 文字工具：点选区里就开输入框
+        if self.tool == Tool::Text {
+            if let Some(sel) = self.sel {
+                if sel.contains(q) {
+                    let txt = self.editing.take().map(|(_, t)| t).unwrap_or_default();
+                    if !txt.is_empty() {
+                        self.annos.push(Anno {
+                            tool: Tool::Text,
+                            pts: vec![q],
+                            color: self.color,
+                            width: self.width,
+                            text: txt,
+                        });
+                    }
+                    self.editing = Some((q, String::new()));
+                    return;
+                }
+            }
+        }
+        // 绘图工具在选区里画
+        if self.tool.need_palette() {
+            if let Some(sel) = self.sel {
+                if sel.contains(q) {
+                    self.cur = Some(Anno {
+                        tool: self.tool,
+                        pts: vec![q],
+                        color: self.color,
+                        width: self.width,
+                        text: String::new(),
+                    });
+                    self.drag = Drag::Draw;
+                    return;
+                }
+            }
+        }
+        // 手柄调整
+        if let Some(sel) = self.sel {
+            if self.tool == Tool::Select {
+                for (idx, pt) in handles(sel) {
+                    if (pt - q).length() <= 6.0 {
+                        self.drag = Drag::Resize(idx, q, sel);
+                        return;
+                    }
+                }
+                if sel.contains(q) {
+                    self.drag = Drag::Move(q, sel);
+                    return;
+                }
+            }
+        }
+        // 只剩「移动/调整选区」工具才允许重新框选，绘图工具绝不重选区
+        if self.tool != Tool::Select {
+            return;
+        }
+        self.sel = Some(Rect::from_min_size(q, Vec2::ZERO));
+        self.annos.clear();
+        self.redo.clear();
+        self.ocr_status = None;
+        self.drag = Drag::New(q);
+    }
+
+    fn update_drag(&mut self, q: Pos2, screen: &Rect) {
+        let q = egui::pos2(q.x.clamp(screen.min.x, screen.max.x), q.y.clamp(screen.min.y, screen.max.y));
+        match self.drag {
+            Drag::New(start) => {
+                self.sel = Some(Rect::from_two_pos(start, q));
+            }
+            Drag::Move(start, sel0) => {
+                let d = q - start;
+                let mut r = sel0.translate(d);
+                r = r.translate(clamp_shift(r, *screen));
+                self.sel = Some(r);
+            }
+            Drag::Resize(idx, start, sel0) => {
+                let d = q - start;
+                let mut min = sel0.min;
+                let mut max = sel0.max;
+                // 0=TL 1=T 2=TR 3=R 4=BR 5=B 6=BL 7=L
+                if matches!(idx, 0 | 6 | 7) {
+                    min.x = (sel0.min.x + d.x).min(max.x - 4.0);
+                }
+                if matches!(idx, 2 | 3 | 4) {
+                    max.x = (sel0.max.x + d.x).max(min.x + 4.0);
+                }
+                if matches!(idx, 0 | 1 | 2) {
+                    min.y = (sel0.min.y + d.y).min(max.y - 4.0);
+                }
+                if matches!(idx, 4 | 5 | 6) {
+                    max.y = (sel0.max.y + d.y).max(min.y + 4.0);
+                }
+                self.sel = Some(Rect::from_min_max(min, max));
+            }
+            Drag::Draw => {
+                if let Some(cur) = self.cur.as_mut() {
+                    cur.pts.push(q);
+                }
+            }
+            Drag::None => {}
+        }
+    }
+
+    fn end_drag(&mut self) {
+        if let Drag::Draw = self.drag {
+            if let Some(cur) = self.cur.take() {
+                if cur.pts.len() > 1 {
+                    self.annos.push(cur);
+                    self.redo.clear();
+                }
+            }
+        }
+        if let Drag::New(_) = self.drag {
+            if let Some(sel) = self.sel {
+                if sel.width() < 4.0 || sel.height() < 4.0 {
+                    self.sel = None;
+                }
+            }
+        }
+        self.drag = Drag::None;
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) -> Option<&'static str> {
+        if self.editing.is_some() {
+            return None;
+        }
+        let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+        let key = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
+        if ctrl && key(egui::Key::C) {
+            return Some("copy");
+        }
+        if ctrl && key(egui::Key::S) {
+            return Some("save");
+        }
+        if ctrl && key(egui::Key::T) {
+            return Some("pin");
+        }
+        if ctrl && key(egui::Key::O) {
+            return Some("ocr");
+        }
+        if ctrl && key(egui::Key::Z) {
+            if shift {
+                if let Some(a) = self.redo.pop() {
+                    self.annos.push(a);
+                }
+            } else if let Some(a) = self.annos.pop() {
+                self.redo.push(a);
+            }
+            return None;
+        }
+        if key(egui::Key::Enter) && self.sel.is_some() {
+            return Some("copy");
+        }
+        if !ctrl && key(egui::Key::X) {
+            self.show_rgb = !self.show_rgb;
+        }
+        if !ctrl && key(egui::Key::C) {
+            if let Some(px) = self.hover_pixel(ctx) {
+                if let Some(shot) = &self.shot {
+                    let c = sample(shot, px.0, px.1);
+                    ctx.copy_text(if self.show_rgb {
+                        format!("rgb({}, {}, {})", c[0], c[1], c[2])
+                    } else {
+                        format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+                    });
+                }
+            }
+            return Some("已复制颜色并退出");
+        }
+        // 方向键微调
+        let step = if shift { 10.0 } else { 1.0 };
+        let (mut dx, mut dy) = (0.0, 0.0);
+        if key(egui::Key::ArrowLeft) {
+            dx = -step;
+        }
+        if key(egui::Key::ArrowRight) {
+            dx = step;
+        }
+        if key(egui::Key::ArrowUp) {
+            dy = -step;
+        }
+        if key(egui::Key::ArrowDown) {
+            dy = step;
+        }
+        if dx != 0.0 || dy != 0.0 {
+            if let Some(sel) = self.sel {
+                let screen = ctx.screen_rect();
+                let mut r = sel.translate(egui::vec2(dx, dy));
+                r = r.translate(clamp_shift(r, screen));
+                self.sel = Some(r);
+            }
+        }
+        None
+    }
+
+    fn hover_pixel(&self, ctx: &egui::Context) -> Option<(i32, i32)> {
+        let shot = self.shot.as_ref()?;
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let q = ctx.input(|i| i.pointer.hover_pos())?;
+        let px = to_shot(p_to_px(q, ppp), shot, ppp);
+        Some((px.x as i32, px.y as i32))
+    }
+
+    // ---------------- 放大镜 ----------------
+
+    fn loupe_rect(&self, screen: &Rect, q: Pos2, bar: Option<Rect>) -> Rect {
+        let mut x = q.x + 24.0;
+        let mut y = q.y + 24.0;
+        if x + LOUPE_W > screen.max.x - 8.0 {
+            x = q.x - LOUPE_W - 24.0;
+        }
+        if y + LOUPE_H > screen.max.y - 8.0 {
+            y = q.y - LOUPE_H - 24.0;
+        }
+        x = x.clamp(screen.min.x + 8.0, (screen.max.x - LOUPE_W - 8.0).max(screen.min.x + 8.0));
+        y = y.clamp(screen.min.y + 8.0, (screen.max.y - LOUPE_H - 8.0).max(screen.min.y + 8.0));
+        let mut r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(LOUPE_W, LOUPE_H));
+        if let Some(b) = bar {
+            if r.intersects(b) {
+                let above = b.min.y - LOUPE_H - 8.0;
+                let below = b.max.y + 8.0;
+                if above >= screen.min.y + 8.0 {
+                    r = r.translate(egui::vec2(0.0, above - r.min.y));
+                } else if below + LOUPE_H <= screen.max.y - 8.0 {
+                    r = r.translate(egui::vec2(0.0, below - r.min.y));
+                }
+            }
+        }
+        r
+    }
+
+    fn paint_loupe(&self, p: &egui::Painter, shot: &Shot, screen: &Rect, q: Pos2) {
+        let b = self.bar_rect(*screen);
+        let bar_opt = if b == Rect::NOTHING { None } else { Some(b) };
+        let box_rect = self.loupe_rect(screen, q, bar_opt);
+        p.rect_filled(box_rect, 6.0, Color32::WHITE);
+        p.rect_stroke(box_rect, 6.0, Stroke::new(1.0_f32, SOFT_BORDER));
+
+        let ppp = 1.0_f32;
+        let cx = (q.x * ppp) as i32;
+        let cy = (q.y * ppp) as i32;
+        let cell = LOUPE_ZOOM;
+        let size = LOUPE_SRC as f32 * cell;
+        let grid = Rect::from_min_size(
+            egui::pos2(
+                box_rect.min.x + ((LOUPE_W - size) / 2.0).max(0.0),
+                box_rect.min.y + 8.0,
+            ),
+            egui::vec2(size, size),
+        );
+        let half = LOUPE_SRC / 2;
+        for dy in 0..LOUPE_SRC {
+            for dx in 0..LOUPE_SRC {
+                let c = sample(shot, cx - half + dx, cy - half + dy);
+                let cr = Rect::from_min_size(
+                    grid.min + egui::vec2(dx as f32 * cell, dy as f32 * cell),
+                    egui::vec2(cell, cell),
+                );
+                p.rect_filled(
+                    cr,
+                    0.0,
+                    Color32::from_rgb(c[0], c[1], c[2]),
+                );
+            }
+        }
+        let gridline = Color32::from_rgba_unmultiplied(255, 255, 255, 60);
+        for i in 1..LOUPE_SRC {
+            let x = grid.min.x + i as f32 * cell;
+            p.line_segment([egui::pos2(x, grid.min.y), egui::pos2(x, grid.max.y)], Stroke::new(1.0_f32, gridline));
+            let y = grid.min.y + i as f32 * cell;
+            p.line_segment([egui::pos2(grid.min.x, y), egui::pos2(grid.max.x, y)], Stroke::new(1.0_f32, gridline));
+        }
+        let center = Rect::from_min_size(
+            grid.min + egui::vec2(half as f32 * cell, half as f32 * cell),
+            egui::vec2(cell, cell),
+        );
+        p.rect_stroke(center.expand(1.0), 0.0, Stroke::new(1.0_f32, Color32::BLACK));
+        p.rect_stroke(center, 0.0, Stroke::new(1.0_f32, Color32::WHITE));
+        p.rect_stroke(grid, 0.0, Stroke::new(1.0_f32, SOFT_BORDER));
+
+        let c = sample(shot, cx, cy);
+        let color = Color32::from_rgb(c[0], c[1], c[2]);
+        let swatch = Rect::from_min_size(
+            egui::pos2(box_rect.min.x + 12.0, box_rect.min.y + 172.0),
+            egui::vec2(28.0, 32.0),
+        );
+        p.rect_filled(swatch, 3.0, color);
+        p.rect_stroke(swatch, 3.0, Stroke::new(1.0_f32, SOFT_BORDER));
+        let hex = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        let rgb = format!("rgb({}, {}, {})", c[0], c[1], c[2]);
+        let (main, other) = if self.show_rgb { (rgb, hex) } else { (hex, rgb) };
+        p.text(
+            egui::pos2(box_rect.min.x + 50.0, box_rect.min.y + 176.0),
+            egui::Align2::LEFT_TOP,
+            main,
+            egui::FontId::proportional(13.0),
+            HINT_BG,
+        );
+        p.text(
+            egui::pos2(box_rect.min.x + 50.0, box_rect.min.y + 194.0),
+            egui::Align2::LEFT_TOP,
+            other,
+            egui::FontId::proportional(12.0),
+            SUBTLE,
+        );
+        let (vx, vy, _, _) = platform::virtual_rect();
+        p.text(
+            egui::pos2(box_rect.min.x + 12.0, box_rect.min.y + 214.0),
+            egui::Align2::LEFT_TOP,
+            format!("X: {}   Y: {}", vx + cx, vy + cy),
+            egui::FontId::proportional(11.0),
+            SUBTLE,
+        );
+        p.text(
+            egui::pos2(box_rect.min.x + 12.0, box_rect.min.y + 232.0),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "C 复制{}并退出 · X 切换",
+                if self.show_rgb { "RGB" } else { "HEX" }
+            ),
+            egui::FontId::proportional(11.0),
+            SUBTLE,
+        );
+    }
+
+    // ---------------- 工具条 ----------------
+
+    fn bar_size(&self) -> Vec2 {
+        // 12 个 30px 按钮 + 间距 2 + 两条分隔线 + 内边距 6
+        let w = 12.0 * 30.0 + 11.0 * 2.0 + 2.0 * 8.0 + 12.0;
+        let h = if self.tool.need_palette() { 66.0 } else { 42.0 };
+        egui::vec2(w, h)
+    }
+
+    fn bar_rect(&self, screen: Rect) -> Rect {
+        let Some(sel) = self.sel else {
+            return Rect::NOTHING;
+        };
+        let size = self.bar_size();
+        let mut x = sel.max.x - size.x;
+        x = x.min(screen.max.x - size.x - 8.0).max(screen.min.x + 8.0);
+        let mut y = sel.max.y + 12.0;
+        if y + size.y > screen.max.y - 8.0 {
+            y = sel.min.y - size.y - 12.0;
+        }
+        y = y.max(screen.min.y + 8.0).min(screen.max.y - size.y - 8.0);
+        Rect::from_min_size(egui::pos2(x, y), size)
+    }
+
+    /// 画工具条并处理点击；返回要执行的动作
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        p: &egui::Painter,
+        bar: Rect,
+        sel: Rect,
+    ) -> Option<&'static str> {
+        let _ = sel;
+        if bar == Rect::NOTHING {
+            return None;
+        }
+        let mut action = None;
+        p.rect_filled(bar, 6.0, Color32::WHITE);
+        p.rect_stroke(bar, 6.0, Stroke::new(1.0_f32, PANEL_BORDER));
+
+        let names = [
+            "select", "rectangle", "arrow", "pen", "text", "undo", "redo", "ocr", "save", "pin",
+            "copy", "cancel",
+        ];
+        let mut x = bar.min.x + 6.0;
+        let y = bar.min.y + 6.0;
+        for (i, name) in names.iter().enumerate() {
+            let btn = Rect::from_min_size(egui::pos2(x, y), egui::vec2(30.0, 30.0));
+            let id = egui::Id::new(("shot-btn", name));
+            let resp = ui.interact(btn, id, Sense::click());
+            let checked = match *name {
+                "select" => self.tool == Tool::Select,
+                "rectangle" => self.tool == Tool::Rect,
+                "arrow" => self.tool == Tool::Arrow,
+                "pen" => self.tool == Tool::Pen,
+                "text" => self.tool == Tool::Text,
+                _ => false,
+            };
+            let enabled = match *name {
+                "undo" => !self.annos.is_empty(),
+                "redo" => !self.redo.is_empty(),
+                _ => !self.ocr_busy || *name == "cancel",
+            };
+            if checked {
+                p.rect_filled(btn, 4.0, CHECKED_BG);
+            } else if resp.hovered() {
+                p.rect_filled(btn, 4.0, HOVER_BG);
+            }
+            let ink = if !enabled {
+                Color32::from_gray(180)
+            } else if matches!(*name, "pin" | "copy") {
+                BLUE
+            } else {
+                INK
+            };
+            draw_icon(p, icon_rect(btn), name, ink);
+            if resp.clicked() && enabled {
+                match *name {
+                    "select" => self.tool = Tool::Select,
+                    "rectangle" => self.tool = Tool::Rect,
+                    "arrow" => self.tool = Tool::Arrow,
+                    "pen" => self.tool = Tool::Pen,
+                    "text" => self.tool = Tool::Text,
+                    "undo" => {
+                        if let Some(a) = self.annos.pop() {
+                            self.redo.push(a);
+                        }
+                    }
+                    "redo" => {
+                        if let Some(a) = self.redo.pop() {
+                            self.annos.push(a);
+                        }
+                    }
+                    "ocr" => action = Some("ocr"),
+                    "save" => action = Some("save"),
+                    "pin" => action = Some("pin"),
+                    "copy" => action = Some("copy"),
+                    "cancel" => action = Some("已取消截图"),
+                    _ => {}
+                }
+            }
+            resp.on_hover_text(tooltip(name));
+            x += 30.0 + 2.0;
+            if *name == "text" || *name == "redo" {
+                let line_x = x + 3.0;
+                p.line_segment(
+                    [
+                        egui::pos2(line_x, bar.min.y + 9.0),
+                        egui::pos2(line_x, bar.min.y + 33.0),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_rgb(0xE3, 0xE8, 0xEF)),
+                );
+                x += 8.0;
+            }
+            let _ = i;
+        }
+
+        // 调色板 + 线宽（只在绘图工具下显示，原版如此）
+        if self.tool.need_palette() {
+            let row_y = bar.min.y + 42.0;
+            let mut cx = bar.min.x + 8.0;
+            for (i, c) in PALETTE.iter().enumerate() {
+                let dot = Rect::from_center_size(
+                    egui::pos2(cx + 9.0, row_y + 9.0),
+                    egui::vec2(18.0, 18.0),
+                );
+                let resp = ui.interact(dot, egui::Id::new(("shot-color", i)), Sense::click());
+                p.rect_filled(dot, 9.0, *c);
+                let border = if self.color == *c {
+                    Stroke::new(2.0_f32, BLUE)
+                } else {
+                    Stroke::new(1.0_f32, SOFT_BORDER)
+                };
+                p.rect_stroke(dot, 9.0, border);
+                if resp.clicked() {
+                    self.color = *c;
+                }
+                resp.on_hover_text(format!(
+                    "#{:02X}{:02X}{:02X}",
+                    c.r(),
+                    c.g(),
+                    c.b()
+                ));
+                cx += 18.0 + 7.0;
+            }
+            cx += 10.0;
+            for (i, w) in WIDTHS.iter().enumerate() {
+                let b = Rect::from_min_size(egui::pos2(cx, row_y - 2.0), egui::vec2(24.0, 22.0));
+                let resp = ui.interact(b, egui::Id::new(("shot-width", i)), Sense::click());
+                if self.width == *w {
+                    p.rect_filled(b, 4.0, CHECKED_BG);
+                } else if resp.hovered() {
+                    p.rect_filled(b, 4.0, HOVER_BG);
+                }
+                p.circle_filled(b.center(), w / 2.0 + 1.0, INK);
+                if resp.clicked() {
+                    self.width = *w;
+                }
+                resp.on_hover_text(format!("{w} px"));
+                cx += 24.0 + 2.0;
+            }
+        }
+
+        // 状态行（OCR 提示）
+        if let Some(status) = self.ocr_status.clone() {
+            p.rect_filled(bar.expand2(egui::vec2(0.0, 0.0)), 6.0, Color32::WHITE);
+            p.text(
+                egui::pos2(bar.min.x + 8.0, bar.max.y + 6.0),
+                egui::Align2::LEFT_TOP,
+                status,
+                egui::FontId::proportional(12.0),
+                SUBTLE,
+            );
+        }
+        action
     }
 
     // ---------------- 主页面 ----------------
 
     pub fn ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         self.poll(ctx);
-
-        // 调试用：TOOLBOX_SHOT=1 启动即进截图
         if !self.autostarted {
             self.autostarted = true;
             if std::env::var("TOOLBOX_SHOT").is_ok() && !self.busy {
@@ -674,10 +1143,9 @@ impl ShotTool {
 
         widgets::hint(
             ui,
-            "区域截屏：全屏变暗后拖出选区，工具条里可标注、取色、识别文字、贴到桌面",
+            "区域截屏：屏幕变暗后拖框选区，工具条可标注 / 取色 / 识别文字 / 贴到桌面",
         );
         ui.add_space(6.0);
-
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!self.busy, egui::Button::new("开始截图"))
@@ -685,7 +1153,7 @@ impl ShotTool {
             {
                 self.start_capture(ctx);
             }
-            widgets::hint(ui, "Enter 复制 · Esc 取消 · C 复制鼠标处颜色");
+            widgets::hint(ui, "Enter 复制 · Ctrl+S 保存 · Ctrl+T 贴图 · Ctrl+O 识别 · Esc 取消");
             if self.busy {
                 ui.spinner();
             }
@@ -696,18 +1164,24 @@ impl ShotTool {
         ui.horizontal(|ui| {
             if ui.button("贴剪贴板图片").clicked() {
                 match platform::clipboard_image() {
-                    Ok(shot) => match image::RgbaImage::from_raw(shot.w as u32, shot.h as u32, shot.px.clone()) {
-                        Some(buf) => {
-                            let img = image::DynamicImage::ImageRgba8(buf);
-                            pin::request(ctx, "贴图".to_owned(), &img);
-                            self.msg = "已把剪贴板图片贴到最上层".to_owned();
-                            self.msg_ok = true;
+                    Ok(shot) => {
+                        match image::RgbaImage::from_raw(
+                            shot.w as u32,
+                            shot.h as u32,
+                            shot.px.clone(),
+                        ) {
+                            Some(buf) => {
+                                let img = image::DynamicImage::ImageRgba8(buf);
+                                pin::request(ctx, "桌面贴图".to_owned(), &img);
+                                self.msg = "已把剪贴板图片贴到最上层".to_owned();
+                                self.msg_ok = true;
+                            }
+                            None => {
+                                self.msg = "剪贴板图片解析失败".to_owned();
+                                self.msg_ok = false;
+                            }
                         }
-                        None => {
-                            self.msg = "剪贴板图片解析失败".to_owned();
-                            self.msg_ok = false;
-                        }
-                    },
+                    }
                     Err(e) => {
                         self.msg = e;
                         self.msg_ok = false;
@@ -720,14 +1194,13 @@ impl ShotTool {
             if ui.button("显示全部贴图").clicked() {
                 pin::set_hidden_all(false);
             }
-            widgets::hint(ui, "贴图窗口滚轮缩放、拖拽移动、双击关闭");
+            widgets::hint(ui, "贴图窗口滚轮缩放 · 拖拽移动 · 双击关闭");
         });
 
-        if self.expect_overlay && self.shot.is_some() {
+        if self.live && self.shot.is_some() {
             self.overlay(ctx);
         }
 
-        // 上次结果
         if let Some(last) = &self.last {
             ui.add_space(8.0);
             widgets::section(ui, "上次结果");
@@ -740,8 +1213,9 @@ impl ShotTool {
             }
             if let Some(tex) = &self.last_tex {
                 let size = tex.size_vec2();
-                let max_w = ui.available_width().min(720.0);
-                let scale = (max_w / size.x).min(300.0 / size.y).min(1.0);
+                let scale = (ui.available_width().min(720.0) / size.x)
+                    .min(300.0 / size.y)
+                    .min(1.0);
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(
                     tex.id(),
                     size * scale,
@@ -759,34 +1233,17 @@ impl ShotTool {
             });
         }
 
-        if !self.ocr_text.is_empty() {
+        if !self.page_ocr.is_empty() {
             ui.add_space(8.0);
             widgets::section(ui, "识别结果");
-            ui.horizontal(|ui| {
-                widgets::copy(ui, &self.ocr_text);
-                if !self.ocr_src.is_empty() {
-                    widgets::hint(ui, &self.ocr_src);
-                }
-            });
-            let mut view = self.ocr_text.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("shot-ocr")
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut view)
-                            .desired_rows(6)
-                            .desired_width(f32::INFINITY)
-                            .interactive(false),
-                    );
-                });
+            widgets::output(ui, &self.page_ocr, 6);
         }
 
         ui.add_space(12.0);
         widgets::section(ui, "滚动长截图");
         widgets::hint(
             ui,
-            "先「开始截图」框出要长截的区域并复制/取消回主界面 → 设好参数点开始 → 3 秒内把鼠标移到目标窗口",
+            "先截一次并框出区域（复制或取消回主界面），设好参数点开始 → 3 秒内把鼠标移到目标窗口",
         );
         ui.horizontal(|ui| {
             ui.label("滚动次数");
@@ -801,20 +1258,218 @@ impl ShotTool {
             }
         });
     }
+}
 
-    /// 截图确认后由 overlay 调用，把结果留给主页面显示
-    pub(crate) fn remember(&mut self) {
-        if let Some(img) = self.compose() {
-            self.last_tex = None;
-            self.last = Some(img);
+// ---------------- 工具函数 ----------------
+
+fn p_to_px(p: Pos2, ppp: f32) -> Pos2 {
+    egui::pos2(p.x * ppp, p.y * ppp)
+}
+
+fn to_shot(p: Pos2, shot: &Shot, _ppp: f32) -> Pos2 {
+    egui::pos2(
+        p.x.clamp(0.0, shot.w as f32 - 1.0),
+        p.y.clamp(0.0, shot.h as f32 - 1.0),
+    )
+}
+
+fn clamp_shift(r: Rect, screen: Rect) -> Vec2 {
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    if r.min.x < screen.min.x {
+        dx = screen.min.x - r.min.x;
+    }
+    if r.max.x > screen.max.x {
+        dx = screen.max.x - r.max.x;
+    }
+    if r.min.y < screen.min.y {
+        dy = screen.min.y - r.min.y;
+    }
+    if r.max.y > screen.max.y {
+        dy = screen.max.y - r.max.y;
+    }
+    egui::vec2(dx, dy)
+}
+
+fn handles(sel: Rect) -> [(usize, Pos2); 8] {
+    let c = sel.center();
+    [
+        (0, sel.min),
+        (1, egui::pos2(c.x, sel.min.y)),
+        (2, sel.max),
+        (3, egui::pos2(sel.max.x, c.y)),
+        (4, egui::pos2(c.x, sel.max.y)),
+        (5, sel.max),
+        (6, egui::pos2(sel.min.x, sel.max.y)),
+        (7, sel.min),
+    ]
+    .map(|(i, p)| {
+        let p = match i {
+            2 => sel.max,
+            5 => egui::pos2(c.x, sel.max.y),
+            6 => egui::pos2(sel.min.x, sel.max.y),
+            _ => p,
+        };
+        (i, p)
+    })
+}
+
+fn icon_rect(btn: Rect) -> Rect {
+    Rect::from_center_size(btn.center(), egui::vec2(20.0, 20.0))
+}
+
+fn tooltip(name: &str) -> &'static str {
+    match name {
+        "select" => "移动 / 调整选区",
+        "rectangle" => "矩形",
+        "arrow" => "箭头",
+        "pen" => "画笔",
+        "text" => "文字 · 点选区直接输入",
+        "undo" => "撤销 · Ctrl+Z",
+        "redo" => "重做 · Ctrl+Shift+Z",
+        "ocr" => "识别文字 · Ctrl+O",
+        "save" => "保存 PNG · Ctrl+S",
+        "pin" => "贴到桌面 · Ctrl+T · 不改剪贴板",
+        "copy" => "复制并完成 · Enter / Ctrl+C",
+        _ => "取消 · Esc",
+    }
+}
+
+fn draw_icon(p: &egui::Painter, r: Rect, name: &str, color: Color32) {
+    let s = Stroke::new(1.6_f32, color);
+    let u = |x: f32, y: f32| -> Pos2 { egui::pos2(r.min.x + x, r.min.y + y) };
+    match name {
+        "select" => {
+            p.add(egui::Shape::convex_polygon(
+                vec![u(4.0, 2.0), u(15.0, 11.0), u(10.0, 12.0), u(8.0, 17.0)],
+                Color32::TRANSPARENT,
+                Stroke::new(1.6_f32, color),
+            ));
+        }
+        "rectangle" => {
+            p.rect_stroke(
+                Rect::from_min_max(u(3.0, 4.0), u(17.0, 16.0)),
+                0.0,
+                s,
+            );
+        }
+        "arrow" => {
+            p.line_segment([u(3.0, 16.0), u(16.0, 3.0)], s);
+            p.line_segment([u(9.0, 3.0), u(16.0, 3.0)], s);
+            p.line_segment([u(16.0, 3.0), u(16.0, 10.0)], s);
+        }
+        "pen" => {
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    let x = 2.0 + t * 16.0;
+                    let y = 8.0 + (t * std::f32::consts::TAU).sin() * 5.0;
+                    u(x, y)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, s));
+        }
+        "text" => {
+            p.line_segment([u(3.0, 4.0), u(17.0, 4.0)], s);
+            p.line_segment([u(10.0, 4.0), u(10.0, 17.0)], s);
+            p.line_segment([u(6.0, 17.0), u(14.0, 17.0)], s);
+        }
+        "undo" | "redo" => {
+            let flip = |x: f32| if name == "redo" { 20.0 - x } else { x };
+            p.line_segment([u(flip(3.0), 4.0), u(flip(3.0), 10.0)], s);
+            p.line_segment([u(flip(3.0), 10.0), u(flip(9.0), 10.0)], s);
+            p.circle_stroke(u(flip(10.5), 11.0), 5.5, s);
+        }
+        "ocr" => {
+            for (a, b) in [
+                (u(2.0, 6.0), u(2.0, 2.0)),
+                (u(2.0, 2.0), u(6.0, 2.0)),
+                (u(14.0, 2.0), u(18.0, 2.0)),
+                (u(18.0, 2.0), u(18.0, 6.0)),
+                (u(2.0, 14.0), u(2.0, 18.0)),
+                (u(2.0, 18.0), u(6.0, 18.0)),
+                (u(14.0, 18.0), u(18.0, 18.0)),
+                (u(18.0, 18.0), u(18.0, 14.0)),
+            ] {
+                p.line_segment([a, b], s);
+            }
+            p.text(u(10.0, 10.0), egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(9.0), color);
+        }
+        "save" => {
+            p.rect_stroke(Rect::from_min_max(u(3.0, 3.0), u(17.0, 17.0)), 0.0, s);
+            p.rect_stroke(Rect::from_min_max(u(6.0, 3.0), u(14.0, 8.0)), 0.0, s);
+            p.rect_stroke(Rect::from_min_max(u(6.0, 12.0), u(14.0, 17.0)), 0.0, s);
+        }
+        "pin" => {
+            p.line_segment([u(6.0, 3.0), u(14.0, 3.0)], s);
+            p.line_segment([u(7.0, 3.0), u(7.0, 8.0)], s);
+            p.line_segment([u(13.0, 3.0), u(13.0, 8.0)], s);
+            p.add(egui::Shape::convex_polygon(
+                vec![u(7.0, 8.0), u(4.0, 12.0), u(16.0, 12.0), u(13.0, 8.0)],
+                Color32::TRANSPARENT,
+                Stroke::new(1.6_f32, color),
+            ));
+            p.line_segment([u(10.0, 12.0), u(10.0, 18.0)], s);
+        }
+        "copy" => {
+            p.rect_stroke(Rect::from_min_max(u(3.0, 3.0), u(13.0, 14.0)), 0.0, s);
+            p.rect_stroke(Rect::from_min_max(u(7.0, 7.0), u(17.0, 18.0)), 0.0, s);
+        }
+        _ => {
+            p.line_segment([u(5.0, 5.0), u(15.0, 15.0)], s);
+            p.line_segment([u(5.0, 15.0), u(15.0, 5.0)], s);
         }
     }
 }
 
+fn paint_anno(p: &egui::Painter, a: &Anno) {
+    let stroke = Stroke::new(a.width, a.color);
+    match a.tool {
+        Tool::Rect => {
+            if let (Some(f), Some(l)) = (a.pts.first(), a.pts.last()) {
+                p.rect_stroke(Rect::from_two_pos(*f, *l), 0.0, stroke);
+            }
+        }
+        Tool::Arrow => {
+            if a.pts.len() >= 2 {
+                let f = a.pts[0];
+                let l = *a.pts.last().unwrap();
+                p.line_segment([f, l], stroke);
+                arrow_head(p, f, l, stroke);
+            }
+        }
+        Tool::Pen => {
+            if a.pts.len() >= 2 {
+                p.add(egui::Shape::line(a.pts.clone(), stroke));
+            }
+        }
+        Tool::Text => {
+            if let Some(pos) = a.pts.first() {
+                p.text(
+                    *pos,
+                    egui::Align2::LEFT_BOTTOM,
+                    &a.text,
+                    egui::FontId::proportional(16.0),
+                    a.color,
+                );
+            }
+        }
+        Tool::Select => {}
+    }
+}
 
-fn inside(p: Pos2, sel: (i32, i32, i32, i32)) -> bool {
-    let (x, y, w, h) = sel;
-    p.x >= x as f32 && p.x <= (x + w) as f32 && p.y >= y as f32 && p.y <= (y + h) as f32
+fn arrow_head(p: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke) {
+    let v = to - from;
+    let len = v.length().max(0.01);
+    let dir = v / len;
+    let size = 12.0;
+    for a in [2.5_f32, -2.5] {
+        let rot = egui::vec2(
+            dir.x * a.cos() - dir.y * a.sin(),
+            dir.x * a.sin() + dir.y * a.cos(),
+        ) * size;
+        p.line_segment([to, to + rot], stroke);
+    }
 }
 
 fn sample(shot: &Shot, x: i32, y: i32) -> [u8; 3] {
@@ -824,98 +1479,142 @@ fn sample(shot: &Shot, x: i32, y: i32) -> [u8; 3] {
     [shot.px[i], shot.px[i + 1], shot.px[i + 2]]
 }
 
-fn paint_anno(painter: &egui::Painter, a: &Anno, origin: Pos2, ppp: f32) {
-    let stroke = Stroke::new(2.0_f32, a.color);
-    let map = |p: Pos2| -> Pos2 { origin + egui::vec2(p.x / ppp, p.y / ppp) };
+/// 把标注画进像素缓冲（保存 / 复制 / 贴图用），origin 是选区左上角
+fn draw_anno(img: &mut Shot, a: &Anno, origin: (f32, f32), scale: f32) {
+    let (ox, oy) = origin;
+    let put_col = [a.color.r(), a.color.g(), a.color.b(), 255];
+    let thick = ((a.width * scale) / 2.0).round().max(1.0) as i32;
+    let to = |p: Pos2| -> (i32, i32) {
+        (
+            ((p.x - ox) * scale) as i32,
+            ((p.y - oy) * scale) as i32,
+        )
+    };
     match a.tool {
         Tool::Rect => {
             if let (Some(f), Some(l)) = (a.pts.first(), a.pts.last()) {
-                let r = Rect::from_two_pos(map(*f), map(*l));
-                painter.rect_stroke(r, 0.0, stroke);
+                let (x0, y0) = to(*f);
+                let (x1, y1) = to(*l);
+                let (lx, rx) = (x0.min(x1), x0.max(x1));
+                let (ty, by) = (y0.min(y1), y0.max(y1));
+                line(img, lx, ty, rx, ty, put_col, thick);
+                line(img, lx, by, rx, by, put_col, thick);
+                line(img, lx, ty, lx, by, put_col, thick);
+                line(img, rx, ty, rx, by, put_col, thick);
             }
         }
         Tool::Arrow => {
             if a.pts.len() >= 2 {
-                let f = map(a.pts[0]);
-                let l = map(*a.pts.last().unwrap());
-                painter.line_segment([f, l], stroke);
-                arrow_head(painter, f, l, stroke);
-            }
-        }
-        Tool::Brush => {
-            for w in a.pts.windows(2) {
-                painter.line_segment([map(w[0]), map(w[1])], stroke);
-            }
-        }
-        Tool::None => {}
-    }
-}
-
-fn arrow_head(painter: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke) {
-    let v = to - from;
-    let len = v.length().max(0.01);
-    let dir = v / len;
-    let size = 12.0;
-    let left = rotate(dir, 2.5) * size;
-    let right = rotate(dir, -2.5) * size;
-    painter.line_segment([to, to + left], stroke);
-    painter.line_segment([to, to + right], stroke);
-}
-
-fn rotate(v: egui::Vec2, rad: f32) -> egui::Vec2 {
-    egui::vec2(
-        v.x * rad.cos() - v.y * rad.sin(),
-        v.x * rad.sin() + v.y * rad.cos(),
-    )
-}
-
-/// 把标注画进像素缓冲（用于保存/复制/贴图）
-fn draw_anno(img: &mut Shot, a: &Anno, offset: (i32, i32)) {
-    let (ox, oy) = offset;
-    let col = [a.color.r(), a.color.g(), a.color.b(), 255];
-    let pts: Vec<(i32, i32)> = a
-        .pts
-        .iter()
-        .map(|p| (p.x as i32 - ox, p.y as i32 - oy))
-        .collect();
-    match a.tool {
-        Tool::Rect => {
-            if let (Some(f), Some(l)) = (pts.first(), pts.last()) {
-                let (x0, x1) = (f.0.min(l.0), f.0.max(l.0));
-                let (y0, y1) = (f.1.min(l.1), f.1.max(l.1));
-                line(img, x0, y0, x1, y0, col);
-                line(img, x0, y1, x1, y1, col);
-                line(img, x0, y0, x0, y1, col);
-                line(img, x1, y0, x1, y1, col);
-            }
-        }
-        Tool::Arrow => {
-            if pts.len() >= 2 {
-                let f = pts[0];
-                let l = *pts.last().unwrap();
-                line(img, f.0, f.1, l.0, l.1, col);
-                let dx = (l.0 - f.0) as f32;
-                let dy = (l.1 - f.1) as f32;
+                let (x0, y0) = to(a.pts[0]);
+                let (x1, y1) = to(*a.pts.last().unwrap());
+                line(img, x0, y0, x1, y1, put_col, thick);
+                let dx = (x1 - x0) as f32;
+                let dy = (y1 - y0) as f32;
                 let len = (dx * dx + dy * dy).sqrt().max(1.0);
                 let (ux, uy) = (dx / len, dy / len);
-                for s in [2.5f32, -2.5] {
+                for s in [2.5_f32, -2.5] {
                     let (c, si) = (s.cos(), s.sin());
-                    let hx = (ux * c - uy * si) * 12.0;
-                    let hy = (ux * si + uy * c) * 12.0;
-                    line(img, l.0, l.1, l.0 + hx as i32, l.1 + hy as i32, col);
+                    let hx = ((ux * c - uy * si) * 12.0 * scale) as i32;
+                    let hy = ((ux * si + uy * c) * 12.0 * scale) as i32;
+                    line(img, x1, y1, x1 + hx, y1 + hy, put_col, thick);
                 }
             }
         }
-        Tool::Brush => {
-            for w in pts.windows(2) {
-                line(img, w[0].0, w[0].1, w[1].0, w[1].1, col);
+        Tool::Pen => {
+            for w in a.pts.windows(2) {
+                let (x0, y0) = to(w[0]);
+                let (x1, y1) = to(w[1]);
+                line(img, x0, y0, x1, y1, put_col, thick);
             }
         }
-        Tool::None => {}
+        Tool::Text => {
+            if let Some(pos) = a.pts.first() {
+                draw_text(img, &a.text, to(*pos), put_col, (16.0 * scale) as u8);
+            }
+        }
+        Tool::Select => {}
     }
 }
 
-fn line(img: &mut Shot, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+/// 极简 5×7 点阵字体，够画数字、字母和常见符号（像素烘焙用）
+fn draw_text(img: &mut Shot, text: &str, at: (i32, i32), col: [u8; 4], px: u8) {
+    let scale = (px as f32 / 7.0).round().max(1.0) as i32;
+    let mut x = at.0;
+    let y = at.1 - 7 * scale;
+    for ch in text.chars() {
+        if ch == ' ' {
+            x += 4 * scale;
+            continue;
+        }
+        let glyph = glyph(ch);
+        for (row, bits) in glyph.iter().enumerate() {
+            for c in 0..5 {
+                if bits & (1 << (4 - c)) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            put(
+                                img,
+                                x + c as i32 * scale + sx,
+                                y + row as i32 * scale + sy,
+                                col,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+fn glyph(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x19, 0x15, 0x15, 0x13, 0x13],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x0A, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
+fn line(img: &mut Shot, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4], thick: i32) {
     let (mut x, mut y) = (x0, y0);
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
@@ -923,8 +1622,8 @@ fn line(img: &mut Shot, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
     loop {
-        for oy in -1..=1 {
-            for ox in -1..=1 {
+        for oy in -thick..=thick {
+            for ox in -thick..=thick {
                 put(img, x + ox, y + oy, col);
             }
         }

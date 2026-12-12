@@ -171,13 +171,16 @@ fn stitch_append(dst: &mut Shot, next: &Shot) -> usize {
 mod win {
     use super::Shot;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, GetLastError};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_THICKFRAME, WS_VISIBLE,
         WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SW_RESTORE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TRANSPARENT,
     };
@@ -664,6 +667,67 @@ mod win {
         }
     }
 
+    /// 直接用 Win32 把本程序窗口铺满整屏（物理像素），避免 winit 异步 resize 干扰拖拽。
+    pub fn own_window_fullscreen(vx: i32, vy: i32, vw: i32, vh: i32) {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                let style =
+                    (style & !(WS_CAPTION.0 | WS_THICKFRAME.0)) | WS_POPUP.0 | WS_VISIBLE.0;
+                let prev = SetWindowLongW(h, GWL_STYLE, style as i32);
+                let e1 = GetLastError();
+                let r = SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                let e2 = GetLastError();
+                let _ = ShowWindow(h, SW_SHOW);
+                let _ = SetForegroundWindow(h);
+                let _ = (&e1, &r, &e2, &prev);
+            } else {
+
+            }
+        }
+    }
+
+    /// 还原成普通带标题栏的窗口（截图结束用）。
+    pub fn own_window_normal(vx: i32, vy: i32, vw: i32, vh: i32) {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                let style = (style & !(WS_POPUP.0 | WS_VISIBLE.0)) | WS_OVERLAPPEDWINDOW.0;
+                SetWindowLongW(h, GWL_STYLE, style as i32);
+                let _ = SetWindowPos(
+                    h,
+                    HWND_NOTOPMOST,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+
+    /// 本程序窗口的真实屏幕矩形 (x, y, w, h)。
+    pub fn own_window_rect() -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() {
+                    return Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
+                }
+            }
+        }
+        None
+    }
+
     /// 屏幕坐标处的顶层窗口（拾取用）。
     pub fn window_at_point(x: i32, y: i32) -> Option<WinInfo> {
         unsafe {
@@ -695,8 +759,7 @@ mod win {
 #[cfg(windows)]
 pub use win::{
         capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png,
-        restore_own_window,
-        window_title,
+        restore_own_window, own_window_rect, window_title,
         virtual_rect, wheel_at, window_at_point, WinInfo,
     };
 
@@ -793,6 +856,17 @@ pub fn cursor_hwnd() -> Option<isize> {
 
 #[cfg(not(windows))]
 pub fn restore_own_window() {}
+
+#[cfg(not(windows))]
+pub fn own_window_fullscreen(_x: i32, _y: i32, _w: i32, _h: i32) {}
+
+#[cfg(not(windows))]
+pub fn own_window_normal(_x: i32, _y: i32, _w: i32, _h: i32) {}
+
+#[cfg(not(windows))]
+pub fn own_window_rect() -> Option<(i32, i32, i32, i32)> {
+    None
+}
 
 #[cfg(not(windows))]
 pub fn window_title(_hwnd: isize) -> String {

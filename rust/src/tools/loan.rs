@@ -132,7 +132,6 @@ impl LoanTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "全部本地计算，不联网、不留记录");
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {

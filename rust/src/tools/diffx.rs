@@ -73,7 +73,6 @@ impl DiffTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "行级 LCS 对比，适合比配置、比 SQL、比日志片段");
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("对比").clicked() {

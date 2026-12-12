@@ -279,10 +279,6 @@ fn escape_xml(s: &str) -> String {
 
 impl DataFormatTool {
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "JSON / YAML / XML 三者互转，属性用 @name 表示，文本节点用 #text",
-        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {

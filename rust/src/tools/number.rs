@@ -3,6 +3,7 @@ use egui::{RichText, Ui};
 
 #[derive(Default)]
 pub struct NumberTool {
+    tab: usize,
     input: String,
     base: Option<u32>,
     result: String,
@@ -77,68 +78,134 @@ impl NumberTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::section(ui, "进制转换");
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+        let total_h = (crate::ui::theme::body_height() - 34.0).max(200.0);
+        let col_w = ((ui.available_width() - 14.0) / 2.0).max(220.0);
+        let mut idx = self.tab;
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+
+            // 左：输入与操作
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    match idx {
+                        0 => self.base_ui(ui, &pal),
+                        1 => self.roman_ui(ui, &pal),
+                        _ => self.rmb_ui(ui, &pal),
+                    }
+                },
+            );
+
+            // 右：结果
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.label(
+                        RichText::new("结果")
+                            .size(12.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.add_space(6.0);
+                    let text = match idx {
+                        0 => self.result.clone(),
+                        1 => self.roman_out.clone(),
+                        _ => self.amount_out.clone(),
+                    };
+                    let mut view = text.clone();
+                    egui::Frame::none()
+                        .fill(if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+                        } else {
+                            egui::Color32::WHITE
+                        })
+                        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(col_w - 18.0);
+                            ui.set_min_height((total_h - 74.0).max(120.0));
+                            if text.is_empty() {
+                                ui.label(
+                                    RichText::new("转换结果会显示在这里")
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut view)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(10)
+                                        .interactive(false),
+                                );
+                            }
+                        });
+                    if !text.is_empty()
+                        && crate::ui::theme::flat_button(ui, &pal, "复制").clicked()
+                    {
+                        ui.ctx().copy_text(text);
+                    }
+                },
+            );
+        });
+
+        crate::ui::theme::bottom_tabs(ui, &pal, &["进制", "罗马数字", "金额大写"], &mut idx);
+        self.tab = idx;
+    }
+
+    fn base_ui(&mut self, ui: &mut Ui, pal: &crate::ui::theme::Pal) {
         let mut base = self.base();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("源进制").size(13.0));
+            ui.label(RichText::new("源进制").size(12.0).color(pal.ink));
             for b in [2u32, 8, 10, 16] {
                 ui.radio_value(&mut base, b, b.to_string());
             }
             self.base = Some(base);
         });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(240.0)
-                    .hint_text("FF / 1010 / 255"),
-            );
-            if ui.button("转换").clicked() {
+            crate::ui::theme::field(ui, pal, &mut self.input, 200.0, "FF / 1010 / 255");
+            if crate::ui::theme::primary_button(ui, pal, "转换", 70.0).clicked() {
                 self.convert();
             }
         });
         if let Some(err) = &self.error {
-            widgets::status(ui, false, err);
-        }
-        if !self.result.is_empty() {
-            widgets::output(ui, &self.result.clone(), 6);
-        }
-
-        ui.add_space(12.0);
-        widgets::section(ui, "罗马数字");
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.roman_in)
-                    .desired_width(200.0)
-                    .hint_text("2026 或 MMXXVI"),
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(err)
+                    .size(12.0)
+                    .color(egui::Color32::from_rgb(0xC5, 0x22, 0x1F)),
             );
-            if ui.button("互转").clicked() {
+        }
+    }
+
+    fn roman_ui(&mut self, ui: &mut Ui, pal: &crate::ui::theme::Pal) {
+        ui.label(RichText::new("阿拉伯数字 ↔ 罗马数字").size(12.0).color(pal.ink));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            crate::ui::theme::field(ui, pal, &mut self.roman_in, 200.0, "2026 或 MMXXVI");
+            if crate::ui::theme::primary_button(ui, pal, "互转", 70.0).clicked() {
                 self.roman();
             }
-            if !self.roman_out.is_empty() {
-                ui.label(RichText::new(&self.roman_out).monospace().size(14.0));
-                widgets::copy(ui, &self.roman_out);
-            }
         });
+    }
 
-        ui.add_space(12.0);
-        widgets::section(ui, "金额大写");
+    fn rmb_ui(&mut self, ui: &mut Ui, pal: &crate::ui::theme::Pal) {
+        ui.label(RichText::new("金额小写 → 人民币大写").size(12.0).color(pal.ink));
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.amount)
-                    .desired_width(200.0)
-                    .hint_text("12345.67"),
-            );
-            if ui.button("转换").clicked() {
+            crate::ui::theme::field(ui, pal, &mut self.amount, 200.0, "12345.67");
+            if crate::ui::theme::primary_button(ui, pal, "转换", 70.0).clicked() {
                 self.rmb();
             }
         });
-        if !self.amount_out.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.amount_out).size(15.0));
-                widgets::copy(ui, &self.amount_out);
-            });
-        }
     }
 }
 

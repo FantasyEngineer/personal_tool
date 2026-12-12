@@ -138,7 +138,6 @@ impl UnitTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "输入数值后换算到该分类的所有单位；输入单位默认取列表第一项");
         ui.add_space(6.0);
 
         let mut cat = self.cat();

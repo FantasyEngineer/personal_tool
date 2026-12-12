@@ -63,7 +63,6 @@ impl ChmodTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "勾选权限位即得八进制；输入八进制也会同步勾选状态");
         ui.add_space(8.0);
 
         let labels = ["读 r (4)", "写 w (2)", "执行 x (1)"];

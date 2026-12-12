@@ -235,15 +235,19 @@ impl CryptoTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        let mut tab = self.tab();
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut tab, Tab::Jwt, "JWT");
-            ui.selectable_value(&mut tab, Tab::Aes, "AES-256-GCM");
-            ui.selectable_value(&mut tab, Tab::Hmac, "HMAC-SHA256");
-            ui.selectable_value(&mut tab, Tab::Password, "口令派生");
-        });
-        self.tab = Some(tab);
-        ui.separator();
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+        let mut idx = match self.tab() {
+            Tab::Jwt => 0,
+            Tab::Aes => 1,
+            Tab::Hmac => 2,
+            Tab::Password => 3,
+        };
+        let tab = match idx {
+            1 => Tab::Aes,
+            2 => Tab::Hmac,
+            3 => Tab::Password,
+            _ => Tab::Jwt,
+        };
 
         match tab {
             Tab::Jwt => self.jwt_ui(ui),
@@ -251,22 +255,31 @@ impl CryptoTool {
             Tab::Hmac => self.hmac_ui(ui),
             Tab::Password => self.password_ui(ui),
         }
+
+        crate::ui::theme::bottom_tabs(
+            ui,
+            &pal,
+            &["JWT", "AES", "HMAC", "口令哈希"],
+            &mut idx,
+        );
+        self.tab = Some(match idx {
+            1 => Tab::Aes,
+            2 => Tab::Hmac,
+            3 => Tab::Password,
+            _ => Tab::Jwt,
+        });
     }
 
     fn jwt_ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "只解析不联网；填 Secret 可校验 HS256 签名");
         ui.add_space(6.0);
         ui.label(RichText::new("Token").size(13.0));
         widgets::mono_area(ui, "jwt-in", &mut self.jwt_input, 4);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Secret").size(13.0));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.jwt_secret)
-                    .desired_width(260.0)
-                    .hint_text("可选，用于校验签名"),
-            );
-            if ui.button("解析").clicked() {
+            let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+        ui.label(RichText::new("Secret").size(13.0));
+            crate::ui::theme::field(ui, &pal, &mut self.jwt_secret, 260.0, "可选，用于校验签名");
+            if crate::ui::theme::primary_button(ui, &pal, "解析", 70.0).clicked() {
                 self.decode_jwt();
             }
         });
@@ -282,11 +295,6 @@ impl CryptoTool {
     }
 
     fn aes_ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "AES-256-GCM · 口令经 PBKDF2-SHA256（10 万轮）派生密钥 · 输出 v1.salt.nonce.密文",
-        );
-        ui.add_space(6.0);
         ui.label(RichText::new("明文 / 密文").size(13.0));
         widgets::mono_area(ui, "aes-in", &mut self.aes_input, 5);
 
@@ -316,7 +324,6 @@ impl CryptoTool {
     }
 
     fn hmac_ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "HMAC-SHA256 · 输出小写十六进制");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Key").size(13.0));
@@ -334,7 +341,6 @@ impl CryptoTool {
     }
 
     fn password_ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "PBKDF2-SHA256 派生 32 字节密钥");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("口令").size(13.0));

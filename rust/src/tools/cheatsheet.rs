@@ -124,10 +124,6 @@ impl Default for CheatTool {
 
 impl CheatTool {
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "常用命令速查，点一行就复制；都按 Windows / Linux 通用写法整理",
-        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {

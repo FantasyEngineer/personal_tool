@@ -291,10 +291,6 @@ impl ReminderTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "到点会在窗口里弹出提醒并发出提示音；关掉程序就不响，适合上班打卡这类桌面场景",
-        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {

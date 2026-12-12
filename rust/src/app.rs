@@ -19,6 +19,52 @@ enum Route {
 /// 检查更新的异步结果槽
 type UpdSlot = Arc<Mutex<Option<Result<updater::Remote, String>>>>;
 
+/// 原版里带「底部标签」的工具：每个标签存一份独立输入，互不干扰。
+/// 只放不会自己起后台线程的页面，避免多个标签各拉一个线程。
+fn tabbed(id: &str) -> bool {
+    matches!(id, "json")
+}
+
+/// 一个标签页：名字 + 这套工具自己的全部状态
+struct PageTab {
+    title: String,
+    hub: tools::Hub,
+}
+
+struct PageTabs {
+    tabs: Vec<PageTab>,
+    active: usize,
+}
+
+impl PageTabs {
+    fn new(title: &str) -> Self {
+        Self {
+            tabs: vec![PageTab {
+                title: title.to_owned(),
+                hub: tools::Hub::default(),
+            }],
+            active: 0,
+        }
+    }
+
+    fn next_title(&self, base: &str) -> String {
+        let mut n = 1;
+        loop {
+            let t = format!("{base} {n}");
+            if !self.tabs.iter().any(|x| x.title == t) {
+                return t;
+            }
+            n += 1;
+        }
+    }
+}
+
+enum TabAct {
+    Switch(usize),
+    Close(usize),
+    Add,
+}
+
 pub struct App {
     route: Route,
     search: String,
@@ -49,6 +95,11 @@ pub struct App {
     // 设置
     show_settings: bool,
     autostart: bool,
+
+    // 二级页面的底部标签
+    page_tabs: std::collections::HashMap<&'static str, PageTabs>,
+    /// 正在重命名的标签：(工具 id, 第几个标签, 正在输入的名字)
+    renaming: Option<(&'static str, usize, String)>,
 }
 
 impl App {
@@ -99,6 +150,8 @@ impl App {
             upd_msg: String::new(),
             show_settings: false,
             autostart: autostart_on(),
+            page_tabs: std::collections::HashMap::new(),
+            renaming: None,
         };
         app.restyle(&cc.egui_ctx);
         app.tray = crate::tray::init(&cc.egui_ctx);
@@ -140,6 +193,50 @@ impl App {
         };
         style.visuals.widgets.noninteractive.bg_stroke =
             egui::Stroke::new(1.0, pal.border);
+
+        // ---- 二级页面控件样式：照原版 Qt 样式表来 ----
+        // 平按钮 #F0F0F0 底 / #D0D0D0 边 / 12px 字，悬停变 #E0E0E0 + 蓝边蓝字
+        {
+            let w = &mut style.visuals.widgets;
+            for s in [
+                &mut w.inactive,
+                &mut w.hovered,
+                &mut w.active,
+                &mut w.open,
+            ] {
+                s.rounding = egui::Rounding::same(4.0);
+                s.expansion = 0.0;
+            }
+            w.inactive.bg_fill = pal.flat_bg;
+            w.inactive.weak_bg_fill = pal.flat_bg;
+            w.inactive.bg_stroke = egui::Stroke::new(1.0, pal.flat_border);
+            w.inactive.fg_stroke = egui::Stroke::new(1.0, pal.ink);
+
+            w.hovered.bg_fill = pal.flat_hover;
+            w.hovered.weak_bg_fill = pal.flat_hover;
+            w.hovered.bg_stroke = egui::Stroke::new(1.0, pal.accent);
+            w.hovered.fg_stroke = egui::Stroke::new(1.0, pal.accent);
+
+            w.active.bg_fill = pal.flat_hover;
+            w.active.weak_bg_fill = pal.flat_hover;
+            w.active.bg_stroke = egui::Stroke::new(1.0, pal.flat_border);
+            w.active.fg_stroke = egui::Stroke::new(1.0, pal.ink);
+        }
+        style.visuals.selection.bg_fill = pal.accent.gamma_multiply(0.35);
+        style.visuals.selection.stroke = egui::Stroke::new(1.0, pal.accent);
+
+        // 正文 13px、按钮 12px：原版工具页就是这个字号
+        for (text_style, size) in [
+            (egui::TextStyle::Body, 13.0_f32),
+            (egui::TextStyle::Button, 12.0),
+            (egui::TextStyle::Small, 11.0),
+            (egui::TextStyle::Monospace, 13.0),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
+        }
+
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
         style.spacing.interact_size.y = 26.0;
@@ -406,46 +503,181 @@ impl App {
 
     fn tool_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str) {
         let pal = Pal::of(self.dark);
-        let meta = catalog::find(id);
+        let is_tabbed = tabbed(id);
+        if is_tabbed {
+            self.page_tabs
+                .entry(id)
+                .or_insert_with(|| PageTabs::new(catalog::name_of(id)));
+        }
 
-        let frame = egui::Frame::none()
-            .fill(pal.card)
-            .stroke(egui::Stroke::new(1.0, pal.border))
-            .rounding(egui::Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(16.0, 14.0));
+        let mut back = false;
+        let mut act: Option<TabAct> = None;
+        let mut rename_done: Option<String> = None;
 
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(ui.available_height());
+        // 整页留白照原版 QVBoxLayout(15, 15, 15, 10)，控件间距 10
+        egui::Frame::none()
+            .inner_margin(egui::Margin {
+                left: 14.0,
+                right: 14.0,
+                top: 12.0,
+                bottom: 10.0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
-            ui.horizontal(|ui| {
-                if theme::bar_button(ui, &pal, "← 返回").clicked() {
-                    self.route = Route::Home;
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(catalog::name_of(id))
-                        .size(17.0)
-                        .strong()
-                        .color(pal.text),
-                );
-                if let Some(meta) = meta {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        widgets::hint(ui, meta.tip);
+                // ---- 标题行 ----
+                ui.horizontal(|ui| {
+                    if theme::bar_button(ui, &pal, "← 返回").clicked() {
+                        back = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(catalog::name_of(id))
+                            .size(15.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    if let Some(meta) = catalog::find(id) {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let _ = meta;
+                            },
+                        );
+                    }
+                });
+
+                // ---- 内容区：1px 边框 + 6 圆角（原版 QTabWidget::pane）----
+                let strip_h = if is_tabbed { 32.0 } else { 0.0 };
+                // 内容区高度 = 剩余高度 - 标签条 - 间距 - 内容区自身的内边距(上下各 10)
+                let body_h = (ui.available_height() - strip_h - 8.0 - 20.0).max(140.0);
+                let body_h = body_h - 2.0;
+                theme::set_body_height(body_h - 20.0);
+
+                egui::Frame::none()
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.pane))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(body_h);
+                        ui.set_max_height(body_h);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("tool-body", id))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if is_tabbed {
+                                    if let Some(set) = self.page_tabs.get_mut(id) {
+                                        let i = set.active.min(set.tabs.len() - 1);
+                                        set.tabs[i].hub.show(id, ui, ctx);
+                                    }
+                                } else {
+                                    self.hub.show(id, ui, ctx);
+                                }
+                            });
                     });
+
+                // ---- 底部标签条 ----
+                if is_tabbed {
+                    ui.add_space(6.0);
+                    if let Some(set) = self.page_tabs.get_mut(id) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let n = set.tabs.len();
+                            for i in 0..n {
+                                let title = set.tabs[i].title.clone();
+                                let active = i == set.active;
+                                let renaming_here =
+                                    matches!(&self.renaming, Some((rid, ri, _)) if *rid == id && *ri == i);
+                                if renaming_here {
+                                    if let Some((_, _, buf)) = self.renaming.as_mut() {
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(buf).desired_width(96.0),
+                                        );
+                                        resp.request_focus();
+                                        let enter =
+                                            ui.input(|k| k.key_pressed(egui::Key::Enter));
+                                        let esc =
+                                            ui.input(|k| k.key_pressed(egui::Key::Escape));
+                                        if enter || resp.lost_focus() {
+                                            rename_done = Some(buf.clone());
+                                        } else if esc {
+                                            rename_done = Some(String::new());
+                                        }
+                                    }
+                                } else {
+                                    let (resp, closed) = theme::page_tab(
+                                        ui,
+                                        &pal,
+                                        &title,
+                                        active,
+                                        n > 1,
+                                    );
+                                    if resp.clicked() && !closed {
+                                        act = Some(TabAct::Switch(i));
+                                    }
+                                    // 双击标签就地改名（原版行为）
+                                    if resp.double_clicked() {
+                                        self.renaming = Some((id, i, title.clone()));
+                                    }
+                                    if closed {
+                                        act = Some(TabAct::Close(i));
+                                    }
+                                }
+                            }
+                            ui.add_space(2.0);
+                            if theme::bar_button(ui, &pal, "＋").clicked() {
+                                act = Some(TabAct::Add);
+                            }
+                        });
+                    }
                 }
             });
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
+        if back {
+            self.route = Route::Home;
+        }
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.hub.show(id, ui, ctx);
-                });
-        });
+        // 标签操作集中处理，避免上面拿着的可变借用
+        if let Some((rid, ri, _)) = self.renaming.clone() {
+            if let Some(name) = rename_done {
+                if let Some(set) = self.page_tabs.get_mut(rid) {
+                    if !name.trim().is_empty() {
+                        if let Some(t) = set.tabs.get_mut(ri) {
+                            t.title = name.trim().to_owned();
+                        }
+                    }
+                }
+                self.renaming = None;
+            }
+        }
+
+        if let (Some(a), true) = (act, is_tabbed) {
+            if let Some(set) = self.page_tabs.get_mut(id) {
+                match a {
+                    TabAct::Switch(i) => set.active = i,
+                    TabAct::Add => {
+                        let title = set.next_title(catalog::name_of(id));
+                        set.tabs.push(PageTab {
+                            title,
+                            hub: tools::Hub::default(),
+                        });
+                        set.active = set.tabs.len() - 1;
+                    }
+                    TabAct::Close(i) => {
+                        if set.tabs.len() > 1 {
+                            set.tabs.remove(i);
+                            if set.active >= set.tabs.len() {
+                                set.active = set.tabs.len() - 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ---------------- 底部状态栏 ----------------

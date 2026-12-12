@@ -48,7 +48,6 @@ impl DivmodTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "求整除的商和余数，顺带给出浮点结果与向上取整");
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {

@@ -1,10 +1,11 @@
 use crate::ui::widgets;
-use egui::Ui;
+use egui::{RichText, Ui};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum Action {
+    #[default]
     Ping,
     Trace,
     Dns,
@@ -22,6 +23,7 @@ impl Action {
 
 #[derive(Default)]
 pub struct NetTool {
+    action: Action,
     target: String,
     output: String,
     running: bool,
@@ -73,36 +75,29 @@ impl NetTool {
 
     pub fn ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         self.poll(ctx);
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
 
-        widgets::hint(
-            ui,
-            "调用系统自带的 ping / tracert / nslookup，输出直接显示（Windows 的 GBK 输出已转成 UTF-8）",
-        );
-        ui.add_space(6.0);
-
+        let mut action = self.action;
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.target)
-                    .desired_width(280.0)
-                    .hint_text("www.baidu.com / 192.168.1.1"),
+            ui.label(RichText::new("目标").size(12.0).color(pal.ink));
+            crate::ui::theme::field(
+                ui,
+                &pal,
+                &mut self.target,
+                280.0,
+                "www.baidu.com / 192.168.1.1",
             );
             ui.add_enabled_ui(!self.running, |ui| {
-                if ui.button("Ping").clicked() {
-                    self.start(ctx, Action::Ping);
-                }
-                if ui.button("路由追踪").clicked() {
-                    self.start(ctx, Action::Trace);
-                }
-                if ui.button("DNS 查询").clicked() {
-                    self.start(ctx, Action::Dns);
+                if crate::ui::theme::primary_button(ui, &pal, "开始", 70.0).clicked() {
+                    self.start(ctx, action);
                 }
             });
+            if crate::ui::theme::flat_button(ui, &pal, "清空").clicked() {
+                self.output.clear();
+            }
             if self.running {
                 ui.spinner();
-                widgets::hint(ui, "执行中…");
-            }
-            if ui.button("清空").clicked() {
-                self.output.clear();
+                ui.label(RichText::new("执行中…").size(12.0).color(pal.muted));
             }
         });
 
@@ -111,7 +106,8 @@ impl NetTool {
             let mut view = self.output.clone();
             egui::ScrollArea::vertical()
                 .id_salt("net-out")
-                .max_height(420.0)
+                .max_height(400.0)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut view)
@@ -124,6 +120,19 @@ impl NetTool {
         } else {
             widgets::hint(ui, "输出会显示在这里");
         }
+
+        // 底部子工具标签：Ping / 路由追踪 / DNS（原版在 South 方向）
+        let mut idx = match self.action {
+            Action::Ping => 0,
+            Action::Trace => 1,
+            Action::Dns => 2,
+        };
+        crate::ui::theme::bottom_tabs(ui, &pal, &["Ping", "路由追踪", "DNS"], &mut idx);
+        self.action = match idx {
+            1 => Action::Trace,
+            2 => Action::Dns,
+            _ => Action::Ping,
+        };
     }
 }
 

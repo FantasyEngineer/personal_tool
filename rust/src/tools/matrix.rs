@@ -60,7 +60,6 @@ impl MatrixTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "绿色字符雨，全屏挂机当屏保用；调字符大小和速度后重新生成");
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {

@@ -129,7 +129,6 @@ impl DatetimeTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "时间戳按位数自动识别单位；日期支持 ISO 8601、RFC 3339 与常见写法");
         ui.add_space(6.0);
 
         widgets::section(ui, "时间戳 → 日期");

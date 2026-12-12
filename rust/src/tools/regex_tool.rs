@@ -85,7 +85,6 @@ impl RegexTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "边输入边匹配；下方列出每一处命中与分组内容");
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {

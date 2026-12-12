@@ -27,17 +27,20 @@ pub fn copy(ui: &mut Ui, text: &str) {
     }
 }
 
-pub fn mono_area(ui: &mut Ui, id: &str, text: &mut String, rows: usize) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height(220.0)
+pub fn mono_area(ui: &mut Ui, _id: &str, text: &mut String, rows: usize) {
+    let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+    let h = ((rows as f32) * 21.0).clamp(84.0, 420.0);
+    let w = ui.available_width();
+    egui::Frame::none()
+        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin::same(4.0))
         .show(ui, |ui| {
-            ui.add(
+            ui.add_sized(
+                egui::vec2((w - 12.0).max(80.0), h),
                 egui::TextEdit::multiline(text)
                     .font(egui::TextStyle::Monospace)
-                    .desired_rows(rows)
-                    .desired_width(f32::INFINITY)
-                    .code_editor(),
+                    .desired_width(f32::INFINITY),
             );
         });
 }
@@ -48,18 +51,22 @@ pub fn output(ui: &mut Ui, text: &str, rows: usize) {
         return;
     }
     let mut view = text.to_owned();
+    let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
     ui.horizontal(|ui| {
         copy(ui, text);
         hint(ui, &format!("{} 字符", text.chars().count()));
     });
-    egui::ScrollArea::vertical()
-        .id_salt(("out", text.len(), rows))
-        .max_height(200.0)
+    let h = ((rows as f32) * 21.0).clamp(84.0, 420.0);
+    let w = ui.available_width();
+    egui::Frame::none()
+        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin::same(4.0))
         .show(ui, |ui| {
-            ui.add(
+            ui.add_sized(
+                egui::vec2((w - 12.0).max(80.0), h),
                 egui::TextEdit::multiline(&mut view)
                     .font(egui::TextStyle::Monospace)
-                    .desired_rows(rows)
                     .desired_width(f32::INFINITY)
                     .interactive(false),
             );

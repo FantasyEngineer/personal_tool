@@ -121,45 +121,137 @@ impl CodecTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "Base64 / URL 百分号编码 / Unicode 转义，双向互转");
-        ui.add_space(6.0);
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+        let total_w = ui.available_width();
+        let total_h = (crate::ui::theme::body_height() - 34.0).max(200.0);
+        let col_w = ((total_w - 14.0) / 2.0).max(180.0);
+        let mut idx = match self.mode() {
+            Mode::Base64 => 0,
+            Mode::Url => 1,
+            Mode::Unicode => 2,
+        };
 
-        let mut mode = self.mode();
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut mode, Mode::Base64, "Base64");
-            ui.selectable_value(&mut mode, Mode::Url, "URL");
-            ui.selectable_value(&mut mode, Mode::Unicode, "Unicode 转义");
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+
+            // 左：输入内容 + 编码 / 解码
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("输入内容").size(12.0).strong().color(pal.ink));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if crate::ui::theme::success_button(ui, &pal, "解码", 60.0)
+                                    .clicked()
+                                {
+                                    self.decode();
+                                }
+                                if crate::ui::theme::primary_button(ui, &pal, "编码", 60.0)
+                                    .clicked()
+                                {
+                                    self.encode();
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let h = (total_h - 30.0).max(140.0);
+                    egui::Frame::none()
+                        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(col_w - 14.0);
+                            ui.set_min_height(h);
+                            ui.add_sized(
+                                egui::vec2(col_w - 16.0, h - 6.0),
+                                egui::TextEdit::multiline(&mut self.input)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("要编码 / 解码的内容"),
+                            );
+                        });
+                },
+            );
+
+            // 右：结果 + 交换 / 复制
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("结果").size(12.0).strong().color(pal.ink));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if crate::ui::theme::flat_button(ui, &pal, "复制").clicked() {
+                                    ui.ctx().copy_text(self.output.clone());
+                                }
+                                if crate::ui::theme::flat_button(ui, &pal, "交换").clicked() {
+                                    std::mem::swap(&mut self.input, &mut self.output);
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let h = (total_h - 30.0).max(140.0);
+                    let mut out = self.output.clone();
+                    egui::Frame::none()
+                        .fill(if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+                        } else {
+                            egui::Color32::WHITE
+                        })
+                        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(col_w - 14.0);
+                            ui.set_min_height(h);
+                            egui::ScrollArea::vertical()
+                                .id_salt("codec-out")
+                                .auto_shrink([false, false])
+                                .max_height(h - 6.0)
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        egui::vec2(col_w - 18.0, h - 8.0),
+                                        egui::TextEdit::multiline(&mut out)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(f32::INFINITY)
+                                            .interactive(false),
+                                    );
+                                });
+                        });
+                    if let Some(err) = &self.error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(err)
+                                .size(12.0)
+                                .color(egui::Color32::from_rgb(0xC5, 0x22, 0x1F)),
+                        );
+                    }
+                },
+            );
         });
-        self.mode = Some(mode);
 
-        ui.add_space(6.0);
-        ui.label(RichText::new("输入").size(13.0));
-        widgets::mono_area(ui, "codec-in", &mut self.input, 6);
-
-        ui.horizontal(|ui| {
-            if ui.button("编码").clicked() {
-                self.encode();
-            }
-            if ui.button("解码").clicked() {
-                self.decode();
-            }
-            if ui.button("交换上下").clicked() {
-                std::mem::swap(&mut self.input, &mut self.output);
-            }
-            if ui.button("清空").clicked() {
-                self.input.clear();
-                self.output.clear();
-                self.error = None;
-            }
+        // 底部子工具标签：Base64 / URL / Unicode 转义（原版就是 South 方向的 QTabWidget）
+        crate::ui::theme::bottom_tabs(
+            ui,
+            &pal,
+            &["Base64", "URL", "Unicode 转义"],
+            &mut idx,
+        );
+        self.mode = Some(match idx {
+            1 => Mode::Url,
+            2 => Mode::Unicode,
+            _ => Mode::Base64,
         });
-
-        if let Some(err) = &self.error {
-            ui.add_space(4.0);
-            widgets::status(ui, false, err);
-        }
-
-        ui.add_space(6.0);
-        ui.label(RichText::new("结果").size(13.0));
-        widgets::output(ui, &self.output, 6);
     }
 }

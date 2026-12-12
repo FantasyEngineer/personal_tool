@@ -270,10 +270,6 @@ impl S3Tool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "连自己的 MinIO / S3；配置和密钥只存本机，界面上不回显明文",
-        );
         ui.add_space(6.0);
 
         egui::CollapsingHeader::new("连接配置")

@@ -15,7 +15,6 @@ impl ColorTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "支持 #RGB / #RRGGBB / #AARRGGBB，也可以直接用色板取色");
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {

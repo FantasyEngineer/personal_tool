@@ -72,6 +72,8 @@ pub struct HashTool {
     algo: Option<Algo>,
     results: Vec<(String, String)>,
     note: Option<String>,
+    /// false=文本哈希 true=文件哈希（原版顶部两个模式按钮）
+    file_mode: bool,
 }
 
 impl HashTool {
@@ -127,63 +129,170 @@ impl HashTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "文本哈希即时计算；文件哈希按 64KB 分块读取，大文件也只占很少内存");
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+
+        // 顶部：文本哈希 / 文件哈希 两个模式按钮（原版 90×30、选中蓝底白字）
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if crate::ui::theme::mode_button(ui, &pal, "文本哈希", !self.file_mode, 90.0).clicked()
+            {
+                self.file_mode = false;
+            }
+            if crate::ui::theme::mode_button(ui, &pal, "文件哈希", self.file_mode, 90.0).clicked()
+            {
+                self.file_mode = true;
+            }
+        });
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("算法").size(13.0));
-            let mut algo = self.current();
-            for a in Algo::all() {
-                ui.radio_value(&mut algo, a, a.name());
-            }
-            self.algo = Some(algo);
-        });
-
-        ui.add_space(6.0);
-        ui.label(RichText::new("文本").size(13.0));
-        widgets::mono_area(ui, "hash-in", &mut self.text, 4);
-        ui.horizontal(|ui| {
-            if ui.button("计算").clicked() {
-                self.hash_text();
-            }
-            if ui.button("全部算法").clicked() {
-                self.hash_all_text();
-            }
-            if ui.button("清空").clicked() {
-                *self = Self::default();
-            }
-        });
-
-        ui.add_space(10.0);
-        ui.label(RichText::new("文件").size(13.0));
-        ui.horizontal(|ui| {
-            if ui.button("选择文件…").clicked() {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    self.file = Some(path);
-                }
-            }
-            if ui.button("计算文件哈希").clicked() {
-                self.hash_file();
-            }
-            match &self.file {
-                Some(p) => {
-                    ui.label(RichText::new(p.display().to_string()).size(12.0));
-                }
-                None => widgets::hint(ui, "未选择文件"),
-            }
-        });
-
-        if let Some(note) = &self.note {
+        if !self.file_mode {
+            // ---- 文本模式：输入内容 → 大输入框 → 居中「计算哈希」----
+            ui.label(RichText::new("输入内容").size(12.0).strong().color(pal.ink));
+            ui.add_space(4.0);
+            let edit_h = (ui.available_height() - 210.0).max(120.0);
+            egui::Frame::none()
+                .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                .rounding(egui::Rounding::same(4.0))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(edit_h);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(8),
+                    );
+                });
             ui.add_space(6.0);
-            widgets::hint(ui, note);
-        }
-
-        if !self.results.is_empty() {
-            ui.add_space(8.0);
-            widgets::section(ui, "结果");
-            for (name, value) in &self.results {
-                widgets::kv(ui, name, value);
-            }
+            ui.vertical_centered(|ui| {
+                if crate::ui::theme::primary_button(ui, &pal, "计算哈希", 100.0).clicked() {
+                    self.hash_all_text();
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("计算结果")
+                    .size(12.0)
+                    .strong()
+                    .color(pal.ink),
+            );
+            ui.add_space(4.0);
+            let mut text = if self.results.is_empty() {
+                String::new()
+            } else {
+                self.results
+                    .iter()
+                    .map(|(n, v)| format!("{n}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            egui::Frame::none()
+                .fill(if ui.visuals().dark_mode {
+                    egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+                } else {
+                    egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+                })
+                .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                .rounding(egui::Rounding::same(4.0))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(150.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("hash-res")
+                        .auto_shrink([false, false])
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        });
+                });
+        } else {
+            // ---- 文件模式：拖拽区 + 居中「选择文件」----
+            ui.label(RichText::new("选择文件").size(12.0).strong().color(pal.ink));
+            ui.add_space(4.0);
+            let drop_h = (ui.available_height() - 200.0).max(110.0);
+            egui::Frame::none()
+                .fill(if ui.visuals().dark_mode {
+                    egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+                } else {
+                    egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+                })
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(0xB0)))
+                .rounding(egui::Rounding::same(6.0))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(drop_h);
+                    ui.centered_and_justified(|ui| {
+                        let text = match &self.file {
+                            Some(p) => p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.display().to_string()),
+                            None => "将文件拖到此处，或点击下方选择文件".to_owned(),
+                        };
+                        ui.label(RichText::new(text).size(13.0).color(pal.muted));
+                    });
+                });
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                if crate::ui::theme::primary_button(ui, &pal, "选择文件", 100.0).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                        self.file = Some(path);
+                        self.hash_file();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("计算结果")
+                    .size(12.0)
+                    .strong()
+                    .color(pal.ink),
+            );
+            ui.add_space(4.0);
+            let mut text = match (&self.note, self.results.is_empty()) {
+                (Some(n), _) if n.starts_with("读取失败") => n.clone(),
+                (Some(n), false) => {
+                    let mut s = n.clone();
+                    for (name, value) in &self.results {
+                        s.push_str(&format!("\n{name}: {value}"));
+                    }
+                    s
+                }
+                _ => String::new(),
+            };
+            egui::Frame::none()
+                .fill(if ui.visuals().dark_mode {
+                    egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+                } else {
+                    egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+                })
+                .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                .rounding(egui::Rounding::same(4.0))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(150.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("hash-file-res")
+                        .auto_shrink([false, false])
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        });
+                });
         }
     }
 }

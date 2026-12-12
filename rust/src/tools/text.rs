@@ -15,7 +15,6 @@ impl TextTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(ui, "所有操作只处理本地文本；结果直接可复制");
         ui.add_space(6.0);
 
         ui.label(RichText::new("输入").size(13.0));

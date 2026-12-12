@@ -49,10 +49,6 @@ impl CronTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "支持标准 5 段写法（分 时 日 月 周），也支持带秒的 6 段写法",
-        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {

@@ -167,10 +167,6 @@ impl UpdateTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        widgets::hint(
-            ui,
-            "只检查版本号并给下载入口，不会自己替换 exe；发布由你说一声再动",
-        );
         ui.add_space(8.0);
         widgets::kv(ui, "本地版本", &self.current);
         if self.checked {

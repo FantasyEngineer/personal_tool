@@ -179,7 +179,7 @@ mod win {
         EnumWindows, GetAncestor, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
         GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, SW_HIDE, SW_MINIMIZE, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP,
         WS_THICKFRAME, WS_VISIBLE,
         WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SW_RESTORE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TRANSPARENT,
@@ -737,6 +737,35 @@ mod win {
         }
     }
 
+    /// 收进托盘：用 Win32 隐藏窗口，而不是 egui 的 Visible(false)。
+    /// Visible(false) 会让 eframe 停掉帧循环，托盘事件就再也不被消费了。
+    pub fn hide_own_window() {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+
+    /// 从托盘里把窗口叫回来
+    pub fn show_own_window() {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
+    /// 直接把自己最小化：滚动长截图时必须让目标窗口接管滚轮
+    pub fn minimize_own_window() {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let _ = ShowWindow(h, SW_MINIMIZE);
+            }
+        }
+    }
+
     /// 直接用 Win32 把本程序窗口铺满整屏（物理像素），避免 winit 异步 resize 干扰拖拽。
     pub fn own_window_fullscreen(vx: i32, vy: i32, vw: i32, vh: i32) {
         unsafe {
@@ -829,7 +858,8 @@ mod win {
 #[cfg(windows)]
 pub use win::{
         capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png, ocr_png_words, OcrWord,
-        restore_own_window, own_window_rect, set_clipboard_text, window_title,
+        restore_own_window, own_window_rect, own_window_normal, own_window_fullscreen,
+        minimize_own_window, hide_own_window, show_own_window, set_clipboard_text, window_title,
         virtual_rect, wheel_at, window_at_point, WinInfo,
     };
 
@@ -932,6 +962,15 @@ pub fn cursor_hwnd() -> Option<isize> {
 #[cfg(not(windows))]
 pub fn restore_own_window() {}
 
+    #[cfg(not(windows))]
+pub fn minimize_own_window() {}
+
+#[cfg(not(windows))]
+pub fn hide_own_window() {}
+
+#[cfg(not(windows))]
+pub fn show_own_window() {}
+
 #[cfg(not(windows))]
 pub fn own_window_fullscreen(_x: i32, _y: i32, _w: i32, _h: i32) {}
 
@@ -991,6 +1030,100 @@ pub fn capture_scrolling(
         }
     }
     Ok(acc)
+}
+
+// ---- 系统状态：CPU / 内存 / 本机 IP ---------------------------------------
+
+#[derive(Clone, Copy, Default)]
+pub struct SysStat {
+    /// CPU 占用百分比（两次采样的差值，第一次是 0）
+    pub cpu: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+}
+
+/// 本机内网 IP：往公网地址连一个 UDP「假连接」，不发包，只为让系统选出默认出口网卡
+pub fn local_ip() -> Option<String> {
+    use std::net::UdpSocket;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    if sock.connect("8.8.8.8:80").is_err() {
+        return None;
+    }
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+#[cfg(windows)]
+pub fn sys_stat() -> SysStat {
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::GetSystemTimes;
+
+    fn ft(f: FILETIME) -> u64 {
+        ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
+    }
+
+    static PREV: OnceLock<Mutex<(u64, u64, u64)>> = OnceLock::new();
+    let slot = PREV.get_or_init(|| Mutex::new((0, 0, 0)));
+
+    let mut idle = FILETIME::default();
+    let mut kern = FILETIME::default();
+    let mut user = FILETIME::default();
+
+    let cpu = unsafe {
+        if GetSystemTimes(
+            Some(&mut idle as *mut _),
+            Some(&mut kern as *mut _),
+            Some(&mut user as *mut _),
+        )
+        .is_ok()
+        {
+            let (i, k, u) = (ft(idle), ft(kern), ft(user));
+            let mut prev = slot.lock().unwrap();
+            let (pi, pk, pu) = *prev;
+            *prev = (i, k, u);
+            let total = k.saturating_sub(pk).saturating_add(u.saturating_sub(pu));
+            let idle_d = i.saturating_sub(pi);
+            if total > 0 {
+                ((total.saturating_sub(idle_d)) as f64 / total as f64 * 100.0) as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    };
+
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    let (used, total) = unsafe {
+        if GlobalMemoryStatusEx(&mut mem).is_ok() {
+            (
+                mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys),
+                mem.ullTotalPhys,
+            )
+        } else {
+            (0, 0)
+        }
+    };
+
+    SysStat {
+        cpu,
+        mem_used: used,
+        mem_total: total,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sys_stat() -> SysStat {
+    SysStat::default()
 }
 
 #[cfg(test)]

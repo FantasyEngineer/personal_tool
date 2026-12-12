@@ -3569,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "toolbox-rs"
-version = "0.1.0"
+version = "1.0.70"
 dependencies = [
  "aes-gcm",
  "base64",

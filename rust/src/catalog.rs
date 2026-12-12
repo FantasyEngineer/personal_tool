@@ -128,8 +128,15 @@ pub const TOOLS: &[Meta] = &[
         id: "screenshot",
         name: "截图贴图",
         cat: Cat::Sys,
-        tip: "全屏 · 延时 · 框选 · 复制 · 滚动长截图",
-        keys: &["screenshot", "jietu", "截图", "长截图", "截屏", "贴图"],
+        tip: "点一下立刻截屏 · 框选 · 标注 · 识别文字 · 复制 / 贴到桌面",
+        keys: &["screenshot", "jietu", "截图", "截屏", "贴图", "tietu"],
+    },
+    Meta {
+        id: "longshot",
+        name: "长截图",
+        cat: Cat::Sys,
+        tip: "框选区域后自动滚动逐帧抓拍，拼成一张长图",
+        keys: &["longshot", "changjietu", "长截图", "滚动截图", "gundongjietu", "scrollshot"],
     },
     Meta {
         id: "ocr",

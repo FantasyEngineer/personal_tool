@@ -21,6 +21,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 720.0])
             .with_min_inner_size([780.0, 560.0])
+            .with_position([120.0, 90.0])
             .with_title("系统工具箱"),
         ..Default::default()
     };

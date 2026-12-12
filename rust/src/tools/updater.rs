@@ -1,13 +1,125 @@
-//! 应用内更新：读 gitee 仓库里的 version.json，和本地版本比对，给出下载入口。
+//! 应用内更新：按多个源挨个试读 version.json，和本地版本比对，给出下载入口。
 //!
-//! 不自动下载替换，只做「有没有新版 + 更新说明 + 打开发布页」。
+//! 只做「有没有新版 + 更新说明 + 打开发布页」，不自动下载替换 exe。
+//! 单源不稳：国内访问 gitee 的 raw 文件经常 TLS 握手后被 RST，所以照原版一样做
+//! 四源回退（Gitee 接口 / GitHub 接口 / GitHub 原文 / Gitee 原文）。
 
 use crate::ui::widgets;
+use base64::Engine;
 use egui::Ui;
 use std::process::Command;
 
-const VERSION_URL: &str = "https://gitee.com/jimmy_hou/personal_tool/raw/main/version.json";
-const RELEASE_URL: &str = "https://gitee.com/jimmy_hou/personal_tool/releases";
+/// Gitee / GitHub 的 contents 接口都会返回 base64 信封，原文地址才是裸 JSON。
+const ENDPOINTS: &[(&str, &str)] = &[
+    (
+        "Gitee 接口",
+        "https://gitee.com/api/v5/repos/jimmy_hou/personal_tool/contents/version.json?ref=main",
+    ),
+    (
+        "GitHub 接口",
+        "https://api.github.com/repos/FantasyEngineer/personal_tool/contents/version.json?ref=main",
+    ),
+    (
+        "GitHub 原文",
+        "https://raw.githubusercontent.com/FantasyEngineer/personal_tool/main/version.json",
+    ),
+    (
+        "Gitee 原文",
+        "https://gitee.com/jimmy_hou/personal_tool/raw/main/version.json",
+    ),
+];
+
+const RELEASE_URL: &str = "https://github.com/FantasyEngineer/personal_tool/releases/latest";
+
+pub struct Remote {
+    pub version: String,
+    pub notes: String,
+}
+
+/// 拉远端 version.json。底部栏和更新页共用，阻塞到 curl 返回。
+pub fn fetch_remote() -> Result<Remote, String> {
+    let mut failures: Vec<String> = Vec::new();
+    for (name, url) in ENDPOINTS {
+        match fetch_one(url) {
+            Ok(r) => return Ok(r),
+            Err(e) => failures.push(format!("- {name}：{e}")),
+        }
+    }
+    Err(format!(
+        "所有更新源都连不上（多半是网络或代理拦了这些地址）：\n{}",
+        failures.join("\n")
+    ))
+}
+
+fn fetch_one(url: &str) -> Result<Remote, String> {
+    let out = Command::new("curl.exe")
+        .args(["-sS", "-L", "-m", "10", "-A", "Toolbox/", url])
+        .output()
+        .map_err(|e| format!("调不到 curl.exe：{e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "请求失败".to_owned()
+        } else {
+            err
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.len() > 1024 * 1024 {
+        return Err("更新信息超出大小限制".to_owned());
+    }
+    parse_version(&text)
+}
+
+/// version.json 可能是裸 JSON，也可能是 contents 接口的 base64 信封。
+fn parse_version(text: &str) -> Result<Remote, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("返回的不是 JSON：{e}"))?;
+
+    let val = if val.get("encoding").and_then(|v| v.as_str()) == Some("base64") {
+        let content = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "信封里没有 content".to_owned())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(content.split_whitespace().collect::<String>())
+            .map_err(|e| format!("base64 解不开：{e}"))?;
+        let inner = String::from_utf8(bytes).map_err(|e| format!("信封不是 UTF-8：{e}"))?;
+        serde_json::from_str(&inner).map_err(|e| format!("信封内容不是 JSON：{e}"))?
+    } else {
+        val
+    };
+
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "没读到 version 字段".to_owned())?
+        .to_owned();
+    let notes = val
+        .get("changelog")
+        .or_else(|| val.get("notes"))
+        .or_else(|| val.get("desc"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    Ok(Remote { version, notes })
+}
+
+pub fn local_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// 远端版本是否比本地新
+pub fn is_newer(remote: &str, local: &str) -> bool {
+    newer(remote, local)
+}
+
+pub fn open_release_page() {
+    let _ = Command::new("cmd")
+        .args(["/C", "start", "", RELEASE_URL])
+        .spawn();
+}
 
 pub struct UpdateTool {
     current: String,
@@ -33,51 +145,18 @@ impl Default for UpdateTool {
 
 impl UpdateTool {
     fn check(&mut self) {
-        let out = Command::new("curl.exe")
-            .args(["-sS", "-L", "-m", "12", VERSION_URL])
-            .output();
-        let text = match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-            Ok(o) => {
-                self.ok = false;
-                self.msg = format!("请求失败：{}", String::from_utf8_lossy(&o.stderr).trim());
-                return;
-            }
+        let remote = match fetch_remote() {
+            Ok(r) => r,
             Err(e) => {
                 self.ok = false;
-                self.msg = format!("调不到 curl.exe：{e}");
+                self.msg = e;
                 return;
             }
         };
-
-        let val: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                self.ok = false;
-                self.msg = format!("返回的不是 JSON：{e}");
-                return;
-            }
-        };
-
-        self.latest = val
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-        self.notes = val
-            .get("changelog")
-            .or_else(|| val.get("notes"))
-            .or_else(|| val.get("desc"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
+        self.latest = remote.version;
+        self.notes = remote.notes;
         self.checked = true;
 
-        if self.latest.is_empty() {
-            self.ok = false;
-            self.msg = "没读到 version 字段".to_owned();
-            return;
-        }
         if newer(&self.latest, &self.current) {
             self.ok = true;
             self.msg = format!("有新版本 {}（本地 {}）", self.latest, self.current);
@@ -103,9 +182,7 @@ impl UpdateTool {
                 self.check();
             }
             if ui.button("打开发布页").clicked() {
-                let _ = Command::new("cmd")
-                    .args(["/C", "start", "", RELEASE_URL])
-                    .spawn();
+                open_release_page();
             }
         });
         ui.add_space(4.0);

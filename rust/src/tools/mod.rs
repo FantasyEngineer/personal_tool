@@ -142,6 +142,41 @@ impl Hub {
         self.shot.start_capture(ctx);
     }
 
+    /// Ctrl+Alt+Shift+S：框完直接进剪贴板
+    pub fn start_shot_copy(&mut self, ctx: &egui::Context) {
+        self.shot.start_capture_copy(ctx);
+    }
+
+    /// Ctrl+Alt+V：把剪贴板里的图片贴到桌面
+    pub fn paste_image(&mut self, ctx: &egui::Context) {
+        if let Ok(s) = crate::platform::clipboard_image() {
+            if let Some(buf) = image::RgbaImage::from_raw(s.w as u32, s.h as u32, s.px.clone()) {
+                pin::request(ctx, "剪贴板贴图".to_owned(), &image::DynamicImage::ImageRgba8(buf));
+            }
+        }
+    }
+
+    /// Ctrl+Alt+H：隐藏 / 显示全部贴图
+    pub fn toggle_pins(&mut self, _ctx: &egui::Context) {
+        let now = pin::hidden_all();
+        pin::set_hidden_all(!now);
+    }
+
+    /// 每帧驱动截图模块：取结果、铺遮罩。截图不在页面上，所以由外壳调用。
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.shot.tick(ctx);
+    }
+
+    /// 长截图结束后要弹给用户看的提示
+    pub fn take_toast(&mut self) -> Option<String> {
+        self.shot.toast.take()
+    }
+
+    /// 长截图入口：拉起遮罩，框选后自动滚动拼接
+    pub fn start_long_shot(&mut self, ctx: &egui::Context) {
+        self.shot.start_long_shot(ctx);
+    }
+
     /// 每帧检查提醒事项，到点返回要弹的内容
     pub fn poll_reminder(&mut self, ctx: &egui::Context) -> Option<String> {
         self.reminder.poll(ctx)

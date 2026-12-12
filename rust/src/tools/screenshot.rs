@@ -125,6 +125,16 @@ pub struct ShotTool {
     busy: bool,
     /// true=抓完就弹遮罩（区域截图）；false=只回主页预览（长截图）
     want_overlay: bool,
+    /// 长截图模式：拉起遮罩等框选，松手即自动滚动拼接
+    pending_scroll: bool,
+    /// 框选完成，下一帧启动滚动
+    scroll_ready: bool,
+    /// 框选松手后直接复制并关掉遮罩（Ctrl+Alt+Shift+S 那条路）
+    auto_copy: bool,
+    /// 框选完成、等下一帧执行「复制 + 关遮罩」
+    copy_ready: bool,
+    /// 记一份 ctx：end_drag 不在 UI 闭包里，撤遮罩时要用
+    pending_ctx: Option<egui::Context>,
 
     sel: Option<Rect>,
     tool: Tool,
@@ -153,6 +163,8 @@ pub struct ShotTool {
 
     msg: String,
     msg_ok: bool,
+    /// 需要弹给用户看的提示（长截图保存路径之类）
+    pub toast: Option<String>,
     prev_size: Option<Vec2>,
     autostarted: bool,
     steps: usize,
@@ -168,6 +180,11 @@ impl Default for ShotTool {
             live: false,
             busy: false,
             want_overlay: false,
+            pending_scroll: false,
+            scroll_ready: false,
+            auto_copy: false,
+            copy_ready: false,
+            pending_ctx: None,
             sel: None,
             tool: Tool::Select,
             color: PALETTE[0],
@@ -190,6 +207,7 @@ impl Default for ShotTool {
             page_ocr: String::new(),
             msg: "点「开始截图」：屏幕变暗后拖框选区，Enter 复制、Esc 取消".to_owned(),
             msg_ok: true,
+            toast: None,
             prev_size: None,
             autostarted: false,
             steps: 10,
@@ -216,20 +234,40 @@ impl ShotTool {
                     self.ocr_status = None;
                     self.editing = None;
                     self.ver += 1;
-                    self.live = self.want_overlay;
+                    let overlay = self.want_overlay;
+                    self.live = overlay;
                     self.covered = false;
                     self.cover_tries = 0;
-                    self.msg = if self.want_overlay {
+                    self.msg = if overlay {
                         format!("{w} × {h}")
                     } else {
                         format!("长截图完成：{w} × {h}")
                     };
                     self.msg_ok = true;
+                    if !overlay {
+                        // 长截图不走遮罩，窗口这时还是全屏的，收尾要还原窗口
+                        let mut note = format!("长截图完成：{w} × {h}");
+                        if let Some(img) = self.compose() {
+                            if let Some(path) = save_long_shot(&img) {
+                                note = format!(
+                                    "长截图已保存\n{}\n{w} × {h}",
+                                    path.display()
+                                );
+                            }
+                        }
+                        if let Some(img) = self.to_image() {
+                            pin::request(ctx, "长截图".to_owned(), &img);
+                        }
+                        self.close_overlay(ctx, &format!("长截图完成：{w} × {h}"));
+                        self.toast = Some(note);
+                    }
                 }
                 Err(e) => {
-                    self.msg = e;
+                    self.msg = e.clone();
                     self.msg_ok = false;
                     self.live = false;
+                    self.toast = Some(format!("长截图失败：{e}"));
+                    self.close_overlay(ctx, &format!("长截图失败：{e}"));
                 }
             }
             ctx.request_repaint();
@@ -267,12 +305,52 @@ impl ShotTool {
         }
     }
 
+    /// 每帧驱动：取抓屏 / OCR 结果，并在截图进行中铺出全屏遮罩。
+    /// 截图不再挂在某个页面上，改由应用外壳每帧调用。
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+        // Ctrl+Alt+Shift+S：框选松手后的下一帧在这里真正复制并撤遮罩
+        if self.copy_ready {
+            self.copy_ready = false;
+            self.auto_copy = false;
+            self.do_copy();
+            dbg(&format!("autocopy done: {}", self.msg));
+            let m = self.msg.clone();
+            self.toast = Some(m.clone());
+            self.close_overlay(ctx, &m);
+        }
+        if std::env::var("TOOLBOX_LOG").is_ok() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::env::temp_dir().join("tb-tick.log"))
+            {
+                let _ = writeln!(
+                    f,
+                    "live={} busy={} shot={} want={} sized={:?}",
+                    self.live,
+                    self.busy,
+                    self.shot.is_some(),
+                    self.want_overlay,
+                    ctx.screen_rect().size()
+                );
+            }
+        }
+        if self.live && self.shot.is_some() {
+            self.overlay(ctx);
+        }
+    }
+
     pub fn start_capture(&mut self, ctx: &egui::Context) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.want_overlay = true;
+        self.pending_scroll = false;
+        self.auto_copy = false;
+        self.pending_ctx = Some(ctx.clone());
         if self.prev_size.is_none() {
             self.prev_size = Some(ctx.screen_rect().size());
         }
@@ -287,7 +365,30 @@ impl ShotTool {
         });
     }
 
-    fn start_scroll(&mut self, ctx: &egui::Context) {
+    pub fn start_long_shot(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.scroll_ready = false;
+        self.auto_copy = false;
+        self.start_capture(ctx);
+        self.pending_scroll = true;
+        self.msg = "框出要长截的区域，松手后自动滚动拼接".to_owned();
+        self.msg_ok = true;
+    }
+
+    /// 框选后直接复制到剪贴板，不弹工具条（对应原版 Ctrl+Alt+Shift+S）
+    pub fn start_capture_copy(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.start_capture(ctx);
+        self.auto_copy = true;
+        self.msg = "框选后直接复制到剪贴板".to_owned();
+        self.msg_ok = true;
+    }
+
+    fn start_scroll(&mut self, ctx: &egui::Context, delay_secs: u64) {
         let Some((sx, sy, sw, sh)) = self.sel_px() else {
             self.msg = "先截一次图并框出要长截的区域，再回来点开始".to_owned();
             self.msg_ok = false;
@@ -297,13 +398,17 @@ impl ShotTool {
         let rect = (vx + sx, vy + sy, sw, sh);
         let steps = self.steps.clamp(1, 60);
         let notches = self.notches;
+        // 遮罩必须撤掉，否则滚轮事件全被它吃掉，目标窗口一动不动
+        self.live = false;
+        self.drag = Drag::None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        self.msg = "3 秒后开始：请把鼠标移到要长截的窗口内容上".to_owned();
+        platform::minimize_own_window();
+        self.msg = format!("{delay_secs} 秒后开始滚动拼接…");
         self.msg_ok = true;
         self.busy = true;
         self.want_overlay = false;
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(delay_secs.max(1)));
             let res = platform::capture_scrolling(rect, steps, notches, |_, _| {});
             *shot_slot().lock().unwrap() = Some(res);
             std::thread::sleep(Duration::from_millis(60));
@@ -344,11 +449,14 @@ impl ShotTool {
         }
     }
     fn close_overlay(&mut self, ctx: &egui::Context, action: &str) {
+        dbg(&format!("close_overlay: {action}"));
         if action != "已取消截图" {
             self.remember();
         }
         self.live = false;
         self.drag = Drag::None;
+        self.pending_scroll = false;
+        self.scroll_ready = false;
         self.cur = None;
         self.editing = None;
         self.ocr_status = None;
@@ -359,6 +467,15 @@ impl ShotTool {
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(120.0, 90.0)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(back));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        // 长截图那条路是 Win32 直接最小化 / 恢复的，egui 记的窗口尺寸会和真实窗口脱节，
+        // 光发 ViewportCommand 收不回来，这里再用 Win32 把窗口摆回普通大小。
+        let ppp = ctx.pixels_per_point().max(0.5);
+        platform::own_window_normal(
+            120,
+            90,
+            (back.x * ppp).round() as i32,
+            (back.y * ppp).round() as i32,
+        );
         self.covered = false;
         self.cover_tries = 0;
         self.prev_size = None;
@@ -532,6 +649,13 @@ impl ShotTool {
     // ---------------- 遮罩层 ----------------
 
     fn overlay(&mut self, ctx: &egui::Context) {
+        // 长截图：用户框完选区松手，这里接手自动滚动拼接
+        if self.scroll_ready {
+            self.scroll_ready = false;
+            self.pending_scroll = false;
+            self.start_scroll(ctx, 1);
+            return;
+        }
         self.cover(ctx);
         let Some(shot) = self.shot.take() else { return };
         let ppp = ctx.pixels_per_point().max(0.5);
@@ -654,6 +778,10 @@ impl ShotTool {
                             (sel.width() * ppp).round(),
                             (sel.height() * ppp).round()
                         ),
+                        None if self.pending_scroll => {
+                            "拖动框出要长截的区域 · 松手后自动滚动拼接 · Esc 取消".to_owned()
+                        }
+                        None if self.auto_copy => "拖动框选 · 松手后直接复制到剪贴板".to_owned(),
                         None => "拖动框选 · C 复制颜色 · X 切换 · Esc 取消".to_owned(),
                     },
                 };
@@ -729,6 +857,7 @@ impl ShotTool {
                     }
                 }
                 if resp.drag_stopped() {
+                    dbg("drag_stopped");
                     if ocr_mode {
                         if self.ocr_sel.is_some() {
                             self.copy_ocr_pick();
@@ -903,6 +1032,13 @@ impl ShotTool {
             if let Some(sel) = self.sel {
                 if sel.width() < 4.0 || sel.height() < 4.0 {
                     self.sel = None;
+                } else if self.pending_scroll {
+                    // 长截图：框完松手就进入自动滚动
+                    self.scroll_ready = true;
+                } else if self.auto_copy {
+                    // 框完直接复制：不在拖拽回调里做（那时 shot 可能还没就位），
+                    // 只立个标记，下一帧 tick 里统一处理
+                    self.copy_ready = true;
                 }
             }
         }
@@ -1370,32 +1506,41 @@ impl ShotTool {
             widgets::hint(ui, "贴图窗口滚轮缩放 · Ctrl+滚轮调透明度 · 拖拽移动 · 双击/Esc 隐藏 · Delete 关闭");
         });
 
-        if self.live && self.shot.is_some() {
-            self.overlay(ctx);
-        }
-
-        ui.add_space(12.0);
-        widgets::section(ui, "滚动长截图");
-        widgets::hint(
-            ui,
-            "先截一次并框出区域（复制或取消回主界面），设好参数点开始 → 3 秒内把鼠标移到目标窗口",
-        );
-        ui.horizontal(|ui| {
-            ui.label("滚动次数");
-            ui.add(egui::DragValue::new(&mut self.steps).range(1..=60));
-            ui.label("每次格数");
-            ui.add(egui::DragValue::new(&mut self.notches).range(-10..=-1));
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("开始滚动拼接"))
-                .clicked()
-            {
-                self.start_scroll(ctx);
-            }
-        });
+        // 遮罩由应用外壳每帧 tick 驱动（截图不再是页面）
     }
 }
 
 // ---------------- 工具函数 ----------------
+
+/// 长图落到「图片\系统工具箱」下，返回实际路径
+fn save_long_shot(shot: &Shot) -> Option<std::path::PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("HOME").map(std::path::PathBuf::from)
+    }?;
+    let dir = base.join("Pictures").join("系统工具箱");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("长截图-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let path = dir.join(name);
+    platform::save_png(shot, &path).ok()?;
+    Some(path)
+}
+
+/// 临时诊断日志（TOOLBOX_LOG=1 时写 %TEMP%\tb-run.log）
+fn dbg(s: &str) {
+    if std::env::var("TOOLBOX_LOG").is_err() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("tb-run.log"))
+    {
+        let _ = writeln!(f, "{s}");
+    }
+}
 
 fn p_to_px(p: Pos2, ppp: f32) -> Pos2 {
     egui::pos2(p.x * ppp, p.y * ppp)

@@ -1,0 +1,233 @@
+//! 工具注册表：名称、分类、说明与搜索关键词。
+//!
+//! 所有界面都从这份静态表生成，新增工具只要在这里加一条，再到 `tools::Hub` 里接上实现。
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cat {
+    Dev,
+    Text,
+    Sys,
+    Calc,
+}
+
+impl Cat {
+    pub const ALL: [Cat; 4] = [Cat::Dev, Cat::Text, Cat::Sys, Cat::Calc];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Cat::Dev => "开发与数据",
+            Cat::Text => "文本与时间",
+            Cat::Sys => "系统与网络",
+            Cat::Calc => "计算与转换",
+        }
+    }
+}
+
+pub struct Meta {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub cat: Cat,
+    pub tip: &'static str,
+    /// 搜索别名：拼音、英文、常见叫法
+    pub keys: &'static [&'static str],
+}
+
+pub const TOOLS: &[Meta] = &[
+    Meta {
+        id: "json",
+        name: "JSON 格式化",
+        cat: Cat::Dev,
+        tip: "格式化 · 校验 · 压缩 · 转义 · 可折叠树",
+        keys: &["json", "geshi", "格式化", "校验"],
+    },
+    Meta {
+        id: "hash",
+        name: "哈希计算",
+        cat: Cat::Dev,
+        tip: "MD5 / SHA1 / SHA256 / SHA512 · 文本与文件",
+        keys: &["hash", "md5", "sha", "哈希", "jiami"],
+    },
+    Meta {
+        id: "codec",
+        name: "编解码",
+        cat: Cat::Dev,
+        tip: "Base64 · URL 编码 · Unicode 转义",
+        keys: &["base64", "url", "unicode", "bianma", "编码", "解码"],
+    },
+    Meta {
+        id: "regex",
+        name: "正则测试",
+        cat: Cat::Dev,
+        tip: "实时匹配 · 高亮 · 分组捕获 · 常用预设",
+        keys: &["regex", "zhengze", "正则", "匹配"],
+    },
+    Meta {
+        id: "crypto",
+        name: "加解密",
+        cat: Cat::Dev,
+        tip: "JWT 解析 · AES-256-GCM · HMAC-SHA256 · 口令派生",
+        keys: &["jwt", "aes", "hmac", "jiami", "加解密", "加密", "解密"],
+    },
+    Meta {
+        id: "generator",
+        name: "生成器",
+        cat: Cat::Dev,
+        tip: "UUID · 随机串 · 二维码",
+        keys: &["uuid", "random", "qrcode", "erweima", "二维码", "随机", "生成"],
+    },
+    Meta {
+        id: "text",
+        name: "文本工具",
+        cat: Cat::Text,
+        tip: "排序 · 去重 · uniq -c · 命名风格 · 统计",
+        keys: &["text", "wenben", "排序", "去重", "驼峰", "下划线"],
+    },
+    Meta {
+        id: "datetime",
+        name: "日期时间",
+        cat: Cat::Text,
+        tip: "时间戳互转 · 多时区对照 · 时间加减",
+        keys: &["time", "timestamp", "shijian", "时间戳", "时区", "日期"],
+    },
+    Meta {
+        id: "cron",
+        name: "Cron 表达式",
+        cat: Cat::Text,
+        tip: "解析 · 下次执行时间 · 中文说明",
+        keys: &["cron", "定时", "dingshi"],
+    },
+    Meta {
+        id: "color",
+        name: "颜色转换",
+        cat: Cat::Text,
+        tip: "HEX / RGB / HSL / HSV / CMYK 互转 · 取色",
+        keys: &["color", "hex", "rgb", "yanse", "颜色"],
+    },
+    Meta {
+        id: "process",
+        name: "进程与端口",
+        cat: Cat::Sys,
+        tip: "进程列表 · 端口占用 · 搜索 · 结束进程",
+        keys: &["process", "ps", "jincheng", "进程", "端口", "duankou"],
+    },
+    Meta {
+        id: "net",
+        name: "网络诊断",
+        cat: Cat::Sys,
+        tip: "Ping · 路由追踪 · DNS 查询",
+        keys: &["ping", "dns", "tracert", "wangluo", "网络", "诊断"],
+    },
+    Meta {
+        id: "chmod",
+        name: "chmod 权限",
+        cat: Cat::Sys,
+        tip: "八进制 ↔ 符号互转 · 权限位可视化",
+        keys: &["chmod", "quanxian", "权限", "755"],
+    },
+    Meta {
+        id: "screenshot",
+        name: "截图贴图",
+        cat: Cat::Sys,
+        tip: "全屏 · 延时 · 框选 · 复制 · 滚动长截图",
+        keys: &["screenshot", "jietu", "截图", "长截图", "截屏", "贴图"],
+    },
+    Meta {
+        id: "ocr",
+        name: "文字识别",
+        cat: Cat::Text,
+        tip: "图片 / 屏幕取字 · 系统 OCR 引擎 · 中英日",
+        keys: &["ocr", "shibie", "识别", "取字", "文字识别", "提取文字"],
+    },
+    Meta {
+        id: "number",
+        name: "数字转换",
+        cat: Cat::Calc,
+        tip: "进制转换 · 罗马数字 · 金额大写",
+        keys: &["base", "hex", "jinzhi", "进制", "罗马", "金额", "大写"],
+    },
+    Meta {
+        id: "unit",
+        name: "单位转换",
+        cat: Cat::Calc,
+        tip: "字节 · 长度 · 重量 · 面积 · 体积 · 速度 · 温度 · 时间",
+        keys: &["unit", "danwei", "单位", "换算"],
+    },
+    Meta {
+        id: "loan",
+        name: "房贷计算器",
+        cat: Cat::Calc,
+        tip: "等额本息 · 等额本金 · 逐月明细",
+        keys: &["loan", "fangdai", "房贷", "贷款", "月供"],
+    },
+    Meta {
+        id: "divmod",
+        name: "商余计算",
+        cat: Cat::Calc,
+        tip: "整除的商与余数",
+        keys: &["divmod", "shangyu", "商", "余数"],
+    },
+    Meta {
+        id: "dataformat",
+        name: "数据格式",
+        cat: Cat::Dev,
+        tip: "JSON / YAML / XML 互转 · 压缩 · 转义",
+        keys: &["yaml", "xml", "json", "geshi", "格式", "转换"],
+    },
+    Meta {
+        id: "diff",
+        name: "文本对比",
+        cat: Cat::Text,
+        tip: "行级 diff · 新增删除统计 · 行号对照",
+        keys: &["diff", "duibi", "对比", "比较", "差异"],
+    },
+    Meta {
+        id: "cheatsheet",
+        name: "开发速查",
+        cat: Cat::Dev,
+        tip: "Git · Docker · K8s · Nginx · MySQL · Java 常用命令，点一行就复制",
+        keys: &["cheat", "sucha", "速查", "命令", "备忘", "nginx", "docker"],
+    },
+    Meta {
+        id: "adb",
+        name: "ADB 调试",
+        cat: Cat::Sys,
+        tip: "设备列表 · 应用列表 · dumpsys · 无线连接 · 自定义 shell",
+        keys: &["adb", "android", "shouji", "调试", "安卓"],
+    },
+    Meta {
+        id: "lockscreen",
+        name: "锁屏 / 防黑屏",
+        cat: Cat::Sys,
+        tip: "全屏黑幕 + 时间 · 挂机防休眠 · 定时自动恢复",
+        keys: &["lock", "suoping", "锁屏", "防黑屏", "防休眠", "挂机"],
+    },
+    Meta {
+        id: "matrix",
+        name: "文字雨",
+        cat: Cat::Sys,
+        tip: "绿色字符雨屏保 · 字号与速度可调",
+        keys: &["matrix", "wenzhiyu", "文字雨", "屏保", "字符雨"],
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static Meta> {
+    TOOLS.iter().find(|m| m.id == id)
+}
+
+pub fn name_of(id: &str) -> &'static str {
+    find(id).map(|m| m.name).unwrap_or("未知工具")
+}
+
+/// 匹配工具：名称、说明、别名都参与，全部转小写比较。
+pub fn matches(meta: &Meta, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if meta.name.to_lowercase().contains(&q) || meta.tip.to_lowercase().contains(&q) {
+        return true;
+    }
+    meta.keys
+        .iter()
+        .any(|k| k.to_lowercase().contains(&q) || q.contains(&k.to_lowercase()))
+}

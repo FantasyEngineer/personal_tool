@@ -173,18 +173,19 @@ mod win {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, GetLastError};
     use windows::Win32::Graphics::Dwm::{
-        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+        DWMWA_TRANSITIONS_FORCEDISABLED,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        FindWindowW, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
         GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, SW_HIDE, SW_MINIMIZE, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SWP_NOACTIVATE, SW_SHOW, SW_HIDE, SW_MINIMIZE, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP,
         WS_THICKFRAME, WS_VISIBLE,
         WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SW_RESTORE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TRANSPARENT,
     };
-    use windows::Win32::System::Threading::{ExitProcess, GetCurrentProcessId};
+    use windows::Win32::System::Threading::{AttachThreadInput, ExitProcess, GetCurrentProcessId, GetCurrentThreadId};
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject,
         GetDIBits, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
@@ -737,6 +738,42 @@ mod win {
         }
     }
 
+    /// 把窗口瞬间挪到屏幕外（不最小化、不激活、没有任何过渡动画）。
+    /// 截图前用它把界面"藏"起来，抓完再摆成全屏遮罩。
+    pub fn park_own_window() {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() {
+                    let _ = SetWindowPos(
+                        h,
+                        HWND_TOPMOST,
+                        -32000,
+                        -32000,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 关闭本窗口的 DWM 过渡动画，保留备用
+    pub fn disable_window_animation() {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let on: i32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    &on as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+
     /// 收进托盘：用 Win32 隐藏窗口，而不是 egui 的 Visible(false)。
     /// Visible(false) 会让 eframe 停掉帧循环，托盘事件就再也不被消费了。
     pub fn hide_own_window() {
@@ -771,6 +808,31 @@ mod win {
         }
     }
 
+    /// 强制把本窗口拿到前台并给它键盘焦点。
+    /// 直接 SetForegroundWindow 会被 Windows 拒绝（后台进程不准抢前台），
+    /// 所以先 AttachThreadInput 到当前前台线程再设置。
+    pub fn force_foreground(h: HWND) {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == h {
+                return;
+            }
+            let our_tid = GetCurrentThreadId();
+            let fg_tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            if fg_tid != 0 && fg_tid != our_tid {
+                let _ = AttachThreadInput(our_tid, fg_tid, true);
+                let _ = SetForegroundWindow(h);
+                let _ = AttachThreadInput(our_tid, fg_tid, false);
+            } else {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
     /// 直接用 Win32 把本程序窗口铺满整屏（物理像素），避免 winit 异步 resize 干扰拖拽。
     pub fn own_window_fullscreen(vx: i32, vy: i32, vw: i32, vh: i32) {
         unsafe {
@@ -791,7 +853,7 @@ mod win {
                 );
                 let e2 = GetLastError();
                 let _ = ShowWindow(h, SW_SHOW);
-                let _ = SetForegroundWindow(h);
+                force_foreground(h);
                 let _ = (&e1, &r, &e2, &prev);
             } else {
 
@@ -865,7 +927,8 @@ pub use win::{
         capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png, ocr_png_words,
         restore_own_window, own_window_rect, own_window_normal,
         minimize_own_window, hide_own_window, show_own_window, set_clipboard_text, window_title,
-        virtual_rect, wheel_at, exit_now,
+        virtual_rect, wheel_at, exit_now, disable_window_animation, park_own_window,
+        own_window_fullscreen, force_foreground,
     };
 
 /// 防黑屏 / 防休眠：on=true 时保持屏幕常亮，on=false 恢复系统默认
@@ -980,6 +1043,15 @@ pub fn show_own_window() {}
 pub fn exit_now(code: i32) -> ! {
     std::process::exit(code)
 }
+
+#[cfg(not(windows))]
+pub fn disable_window_animation() {}
+
+#[cfg(not(windows))]
+pub fn park_own_window() {}
+
+#[cfg(not(windows))]
+pub fn own_window_fullscreen(_vx: i32, _vy: i32, _vw: i32, _vh: i32) {}
 
 #[cfg(not(windows))]
 pub fn own_window_fullscreen(_x: i32, _y: i32, _w: i32, _h: i32) {}

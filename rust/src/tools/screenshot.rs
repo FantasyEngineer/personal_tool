@@ -156,6 +156,8 @@ pub struct ShotTool {
     bar_cur: Rect,
     covered: bool,
     cover_tries: u8,
+    park_frames: u8,
+    capture_at: Option<std::time::Instant>,
 
     last: Option<Shot>,
     last_tex: Option<egui::TextureHandle>,
@@ -202,6 +204,8 @@ impl Default for ShotTool {
             bar_cur: Rect::NOTHING,
             covered: false,
             cover_tries: 0,
+            park_frames: 0,
+            capture_at: None,
             last: None,
             last_tex: None,
             page_ocr: String::new(),
@@ -222,6 +226,7 @@ impl ShotTool {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(res) = shot_slot().lock().unwrap().take() {
             self.busy = false;
+            self.capture_at = None;
             match res {
                 Ok(shot) => {
                     let (w, h) = (shot.w, shot.h);
@@ -238,6 +243,7 @@ impl ShotTool {
                     self.live = overlay;
                     self.covered = false;
                     self.cover_tries = 0;
+                    self.park_frames = 0;
                     self.msg = if overlay {
                         format!("{w} × {h}")
                     } else {
@@ -309,6 +315,15 @@ impl ShotTool {
     /// 截图不再挂在某个页面上，改由应用外壳每帧调用。
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
+        // 兜底：抓屏线程万一没回来，主窗口还停在屏幕外，用户会以为程序没了。
+        if let Some(t) = self.capture_at {
+            if t.elapsed() > Duration::from_secs(4) {
+                self.capture_at = None;
+                self.busy = false;
+                self.live = false;
+                self.close_overlay(ctx, "抓屏超时，窗口已恢复");
+            }
+        }
         // Ctrl+Alt+Shift+S：框选松手后的下一帧在这里真正复制并撤遮罩
         if self.copy_ready {
             self.copy_ready = false;
@@ -347,6 +362,7 @@ impl ShotTool {
             return;
         }
         self.busy = true;
+        self.capture_at = Some(std::time::Instant::now());
         self.want_overlay = true;
         self.pending_scroll = false;
         self.auto_copy = false;
@@ -355,13 +371,13 @@ impl ShotTool {
             self.prev_size = Some(ctx.screen_rect().size());
         }
         self.msg = "正在抓屏…".to_owned();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        // 不最小化：最小化/还原会走 DWM 的滑动动画，用户能明显看到"窗口飞走又飞回来"。
+        // 改成把窗口瞬间挪到屏幕外（SWP_NOACTIVATE，无动画），抓完再直接摆成全屏遮罩。
+        platform::park_own_window();
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(320));
+            std::thread::sleep(Duration::from_millis(90));
             let res = platform::capture_full();
             *shot_slot().lock().unwrap() = Some(res);
-            std::thread::sleep(Duration::from_millis(60));
-            platform::restore_own_window();
         });
     }
 
@@ -418,13 +434,6 @@ impl ShotTool {
 
     /// 把主窗口撑成整屏无边框置顶（窗口刚恢复时命令可能被丢掉，所以每帧自校正）
     fn cover(&mut self, ctx: &egui::Context) {
-        // 窗口还在最小化时发窗口命令会被随后的恢复动作覆盖，先等它可见。
-        if let Some((x, _, _, _)) = platform::own_window_rect() {
-            if x <= -30000 {
-                ctx.request_repaint();
-                return;
-            }
-        }
         let ppp = ctx.pixels_per_point().max(0.5);
         let (vx, vy, vw, vh) = platform::virtual_rect();
         // 比屏幕少 1px：整块贴满显示器会让窗口进入系统"全屏直通"，
@@ -432,7 +441,7 @@ impl ShotTool {
         let want = egui::vec2(vw as f32 / ppp - 1.0, vh as f32 / ppp - 1.0);
         let off = (ctx.screen_rect().size() - want).length() > 3.0;
         if !self.covered || off {
-            if self.cover_tries < 4 {
+            if self.cover_tries < 6 {
                 self.cover_tries += 1;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -446,6 +455,21 @@ impl ShotTool {
             ctx.request_repaint();
         } else {
             self.covered = true;
+        }
+
+        // 窗口此刻还在屏幕外：先在屏幕上"看不见"的地方把尺寸调好、把遮罩画满两帧，
+        // 再把它搬回屏幕。这样用户看到的第一帧就是压暗后的画面，
+        // 不会出现"首页被拉大成全屏"再变暗的过渡帧。
+        if let Some((x, _, _, _)) = platform::own_window_rect() {
+            if x <= -30000 {
+                if !off {
+                    self.park_frames += 1;
+                    if self.park_frames >= 2 {
+                        platform::own_window_fullscreen(vx, vy, vw, vh);
+                    }
+                }
+                ctx.request_repaint();
+            }
         }
     }
     fn close_overlay(&mut self, ctx: &egui::Context, action: &str) {

@@ -369,6 +369,30 @@ mod win {
         }
     }
 
+    /// 写纯文本到剪贴板（CF_UNICODETEXT），失败不报错，调用方只关心是否成功。
+    pub fn set_clipboard_text(s: &str) -> bool {
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return false;
+            }
+            let mut ok = false;
+            if EmptyClipboard().is_ok() {
+                let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = wide.len() * 2;
+                if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                    let ptr = GlobalLock(hmem) as *mut u16;
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                        let _ = GlobalUnlock(hmem);
+                        ok = SetClipboardData(13, HANDLE(hmem.0)).is_ok();
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+            ok
+        }
+    }
+
     /// 读剪贴板里的图片（CF_DIB，支持 24/32 位未压缩），拿不到就报错。
     pub fn clipboard_image() -> Result<Shot, String> {
         unsafe {
@@ -434,6 +458,7 @@ mod win {
     }
 
     mod ocr {
+        use super::OcrWord;
         use windows::core::HSTRING;
         use windows::Globalization::Language;
         use windows::Graphics::Imaging::BitmapDecoder;
@@ -457,6 +482,45 @@ mod win {
 
         /// 对 PNG 字节做 OCR，返回纯文本（按行拼接）。
         pub fn recognize(png: &[u8], lang: &str) -> Result<String, String> {
+            let r = result_of(png, lang)?;
+            let mut text = r.Text().map_err(|e| e.to_string())?.to_string();
+            text = text.replace("\r\n", "\n");
+            Ok(text.trim_end().to_string())
+        }
+
+        /// 同 recognize，但额外返回每个词的包围盒（图像像素坐标），用于框选复制。
+        pub fn recognize_words(png: &[u8], lang: &str) -> Result<(String, Vec<OcrWord>), String> {
+            let r = result_of(png, lang)?;
+            let mut text = r.Text().map_err(|e| e.to_string())?.to_string();
+            text = text.replace("\r\n", "\n");
+            let mut out = Vec::new();
+            let lines = r.Lines().map_err(|e| e.to_string())?;
+            for i in 0..lines.Size().unwrap_or(0) {
+                let line = lines.GetAt(i).map_err(|e| e.to_string())?;
+                let words = line.Words().map_err(|e| e.to_string())?;
+                for j in 0..words.Size().unwrap_or(0) {
+                    let w = words.GetAt(j).map_err(|e| e.to_string())?;
+                    let t = w.Text().map_err(|e| e.to_string())?.to_string();
+                    if t.trim().is_empty() {
+                        continue;
+                    }
+                    let b = w.BoundingRect().map_err(|e| e.to_string())?;
+                    out.push(OcrWord {
+                        text: t,
+                        x: b.X,
+                        y: b.Y,
+                        w: b.Width,
+                        h: b.Height,
+                    });
+                }
+            }
+            Ok((text.trim_end().to_string(), out))
+        }
+
+        fn result_of(
+            png: &[u8],
+            lang: &str,
+        ) -> Result<windows::Media::Ocr::OcrResult, String> {
             unsafe {
                 // WinRT 需要 COM；已经初始化过的话返回 S_FALSE，忽略即可
                 let _ = windows::Win32::System::WinRT::RoInitialize(
@@ -484,20 +548,26 @@ mod win {
                     .map_err(|e| e.to_string())?;
 
                 let engine = engine(lang)?;
-                let result = engine
+                engine
                     .RecognizeAsync(&bitmap)
                     .map_err(|e| e.to_string())?
                     .get()
-                    .map_err(|e| e.to_string())?;
-
-                let mut text = result.Text().map_err(|e| e.to_string())?.to_string();
-                text = text.replace("\r\n", "\n");
-                Ok(text.trim_end().to_string())
+                    .map_err(|e| e.to_string())
             }
         }
     }
 
-    pub use ocr::recognize as ocr_png;
+    pub use ocr::{recognize as ocr_png, recognize_words as ocr_png_words};
+
+    /// OCR 识别出的一个词，坐标是送入识别的那张图的像素坐标
+    #[derive(Clone)]
+    pub struct OcrWord {
+        pub text: String,
+        pub x: f32,
+        pub y: f32,
+        pub w: f32,
+        pub h: f32,
+    }
 
     // ---- 窗口枚举与窗口截图 ------------------------------------------------
 
@@ -758,8 +828,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-        capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png,
-        restore_own_window, own_window_rect, window_title,
+        capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png, ocr_png_words, OcrWord,
+        restore_own_window, own_window_rect, set_clipboard_text, window_title,
         virtual_rect, wheel_at, window_at_point, WinInfo,
     };
 
@@ -811,6 +881,11 @@ pub fn capture_full() -> Result<Shot, String> {
 #[cfg(not(windows))]
 pub fn capture_rect(_x: i32, _y: i32, _w: i32, _h: i32) -> Result<Shot, String> {
     Err("截图目前只支持 Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard_text(_s: &str) -> bool {
+    false
 }
 
 #[cfg(not(windows))]

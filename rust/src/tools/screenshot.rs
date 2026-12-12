@@ -48,9 +48,33 @@ fn shot_slot() -> &'static Mutex<Option<Result<Shot, String>>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-fn ocr_slot() -> &'static Mutex<Option<String>> {
-    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// OCR 结果：整段文字 + 每个词在屏幕坐标下的包围盒（用于框选复制）
+type OcrHit = Result<(String, Vec<(String, egui::Rect)>), String>;
+
+fn ocr_slot() -> &'static Mutex<Option<OcrHit>> {
+    static SLOT: OnceLock<Mutex<Option<OcrHit>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn norm_rect(r: Rect) -> Rect {
+    Rect::from_min_max(
+        egui::pos2(r.min.x.min(r.max.x), r.min.y.min(r.max.y)),
+        egui::pos2(r.min.x.max(r.max.x), r.min.y.max(r.max.y)),
+    )
+}
+
+/// 词之间拼接：只有相邻两个都是英文单词字母时才补空格，中文和数字直接相连
+fn join_words(ws: &[&str]) -> String {
+    let mut out = String::new();
+    for w in ws {
+        if let (Some(a), Some(b)) = (out.chars().last(), w.chars().next()) {
+            if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() {
+                out.push(' ');
+            }
+        }
+        out.push_str(w);
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +138,11 @@ pub struct ShotTool {
     show_rgb: bool,
     ocr_status: Option<String>,
     ocr_busy: bool,
+    /// OCR 识别出的词（文字、屏幕坐标包围盒），非空时进入"拖选文字"状态
+    ocr_words: Vec<(String, Rect)>,
+    /// 拖选文字的框
+    ocr_sel: Option<Rect>,
+
     bar_cur: Rect,
     covered: bool,
     cover_tries: u8,
@@ -151,6 +180,8 @@ impl Default for ShotTool {
             show_rgb: false,
             ocr_status: None,
             ocr_busy: false,
+            ocr_words: Vec::new(),
+            ocr_sel: None,
             bar_cur: Rect::NOTHING,
             covered: false,
             cover_tries: 0,
@@ -203,17 +234,34 @@ impl ShotTool {
             }
             ctx.request_repaint();
         }
-        if let Some(text) = ocr_slot().lock().unwrap().take() {
+        if let Some(res) = ocr_slot().lock().unwrap().take() {
             self.ocr_busy = false;
-            let n = text.chars().count();
-            self.page_ocr = text.clone();
-            if text.starts_with("识别失败") {
-                self.ocr_status = Some(text);
-                self.msg_ok = false;
-            } else {
-                ctx.copy_text(text.clone());
-                self.ocr_status = Some(format!("识别到 {n} 个字符 · 已复制到剪贴板 · Esc 返回调整"));
-                self.msg_ok = true;
+            match res {
+                Ok((text, words)) => {
+                    self.page_ocr = text;
+                    self.ocr_words = words;
+                    // 中文之间不补空格，按词拼成整段
+                    let joined = self.ocr_text(&[]);
+                    let n = joined.chars().count();
+                    self.ocr_sel = None;
+                    if self.ocr_words.is_empty() {
+                        ctx.copy_text(joined);
+                        self.ocr_status =
+                            Some(format!("识别到 {n} 个字符 · 已复制到剪贴板 · Esc 返回调整"));
+                    } else {
+                        // 先整段放进剪贴板，随后拖选哪段就换成哪段
+                        ctx.copy_text(joined);
+                        self.ocr_status = Some(format!(
+                            "识别到 {n} 个字符 · 已全选复制 · 拖动可只复制框住的字 · Esc 返回调整"
+                        ));
+                    }
+                    self.msg_ok = true;
+                }
+                Err(e) => {
+                    self.page_ocr = e.clone();
+                    self.ocr_status = Some(e);
+                    self.msg_ok = false;
+                }
             }
             ctx.request_repaint();
         }
@@ -395,7 +443,7 @@ impl ShotTool {
         pin::request(ctx, "桌面贴图".to_owned(), &img);
     }
 
-    fn do_ocr(&mut self) {
+    fn do_ocr(&mut self, ctx: &egui::Context) {
         let Some(img) = self.compose() else { return };
         let png = match platform::encode_png(&img) {
             Ok(p) => p,
@@ -404,13 +452,78 @@ impl ShotTool {
                 return;
             }
         };
+        // 词框是相对选区像素的，换算成屏幕坐标要加上选区左上角
+        let (ox, oy) = match self.sel {
+            Some(s) => (s.min.x, s.min.y),
+            None => (0.0, 0.0),
+        };
+        // 词框坐标来自"选区裁剪图"的物理像素，除以 ppp 得到屏幕点
+        let scale = ctx.pixels_per_point().max(0.5);
         self.ocr_busy = true;
+        self.ocr_words.clear();
+        self.ocr_sel = None;
         self.ocr_status = Some("正在识别所选区域文字… · Esc 取消".to_owned());
         std::thread::spawn(move || {
-            let text =
-                platform::ocr_png(&png, "zh-Hans").unwrap_or_else(|e| format!("识别失败：{e}"));
-            *ocr_slot().lock().unwrap() = Some(text);
+            let res = match platform::ocr_png_words(&png, "zh-Hans") {
+                Ok((text, words)) => {
+                    let mapped = words
+                        .into_iter()
+                        .map(|w| {
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(ox + w.x / scale, oy + w.y / scale),
+                                egui::vec2(w.w / scale, w.h / scale),
+                            );
+                            (w.text, r)
+                        })
+                        .collect::<Vec<_>>();
+                    Ok((text, mapped))
+                }
+                Err(e) => Err(format!("识别失败：{e}")),
+            };
+            *ocr_slot().lock().unwrap() = Some(res);
         });
+    }
+
+    /// 拖框命中的词下标（按词中心是否落在框里判断，顺序即阅读顺序）
+    fn ocr_picked(&self) -> Vec<usize> {
+        let Some(r) = self.ocr_sel else {
+            return Vec::new();
+        };
+        let r = norm_rect(r);
+        self.ocr_words
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, w))| {
+                let c = w.center();
+                c.x >= r.min.x && c.x <= r.max.x && c.y >= r.min.y && c.y <= r.max.y
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 取词拼成文本：中文之间不加空格，西文之间加空格
+    fn ocr_text(&self, picked: &[usize]) -> String {
+        let words: Vec<&str> = if picked.is_empty() {
+            self.ocr_words.iter().map(|(t, _)| t.as_str()).collect()
+        } else {
+            picked.iter().map(|i| self.ocr_words[*i].0.as_str()).collect()
+        };
+        join_words(&words)
+    }
+
+    fn copy_ocr_pick(&mut self) {
+        let picked = self.ocr_picked();
+        let text = self.ocr_text(&picked);
+        let n = text.chars().count();
+        if n == 0 {
+            self.ocr_status = Some("框里没有识别到文字 · 换个范围再框".to_owned());
+            return;
+        }
+        crate::platform::set_clipboard_text(&text);
+        self.ocr_status = Some(format!(
+            "已复制 {} 个字 · 可继续拖动改选 · Enter 复制全部 · Esc 返回调整",
+            n
+        ));
     }
 
     // ---------------- 遮罩层 ----------------
@@ -498,10 +611,28 @@ impl ShotTool {
                     );
                 }
 
+                // OCR 词框高亮：拖选到的深一点
+                if !self.ocr_words.is_empty() {
+                    let picked = self.ocr_picked();
+                    for (i, (_, wr)) in self.ocr_words.iter().enumerate() {
+                        let on = picked.contains(&i);
+                        let c = if on {
+                            Color32::from_rgba_unmultiplied(0, 120, 215, 150)
+                        } else {
+                            Color32::from_rgba_unmultiplied(38, 132, 255, 34)
+                        };
+                        p.rect_filled(*wr, 1.0, c);
+                    }
+                    if let Some(r) = self.ocr_sel {
+                        let r = norm_rect(r);
+                        p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::WHITE));
+                    }
+                }
+
                 // 选区边框 + 8 个手柄
                 if let Some(sel) = self.sel {
                     p.rect_stroke(sel, 0.0, Stroke::new(1.0_f32, BLUE));
-                    if self.tool == Tool::Select && !self.ocr_busy {
+                    if self.tool == Tool::Select && !self.ocr_busy && self.ocr_words.is_empty() {
                         for (_, pt) in handles(sel) {
                             let hr = Rect::from_center_size(pt, egui::vec2(6.0, 6.0));
                             p.rect_filled(hr, 0.0, Color32::WHITE);
@@ -562,6 +693,8 @@ impl ShotTool {
                         self.annos.clear();
                         self.redo.clear();
                         self.ocr_status = None;
+                        self.ocr_words.clear();
+                        self.ocr_sel = None;
                         self.tool = Tool::Select;
                     } else {
                         close = true;
@@ -570,18 +703,36 @@ impl ShotTool {
 
                 // ---- 鼠标 ----
                 let hit_px = pointer.map(|q| to_shot(p_to_px(q, ppp), &shot, ppp));
+                let ocr_mode = !self.ocr_words.is_empty();
                 if resp.drag_started() && !over_bar {
                     if let Some(q) = resp.interact_pointer_pos() {
-                        self.begin_drag(q, hit_px);
+                        if ocr_mode {
+                            // 用真实按下点做起点，避免丢头几个像素
+                            let start = octx.input(|i| i.pointer.press_origin()).unwrap_or(q);
+                            self.ocr_sel = Some(Rect::from_min_max(start, q));
+                        } else {
+                            self.begin_drag(q, hit_px);
+                        }
                     }
                 }
                 if resp.dragged() && !over_bar {
                     if let Some(q) = resp.interact_pointer_pos() {
-                        self.update_drag(q, &screen);
+                        if ocr_mode {
+                            let start = self.ocr_sel.map(|r| r.min).unwrap_or(q);
+                            self.ocr_sel = Some(Rect::from_min_max(start, q));
+                        } else {
+                            self.update_drag(q, &screen);
+                        }
                     }
                 }
                 if resp.drag_stopped() {
-                    self.end_drag();
+                    if ocr_mode {
+                        if self.ocr_sel.is_some() {
+                            self.copy_ocr_pick();
+                        }
+                    } else {
+                        self.end_drag();
+                    }
                 }
 
                 // ---- 键盘 ----
@@ -589,6 +740,11 @@ impl ShotTool {
                 if octx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     match &self.editing {
                         Some(_) => self.editing = None,
+                        None if !self.ocr_words.is_empty() => {
+                            self.ocr_words.clear();
+                            self.ocr_sel = None;
+                            self.ocr_status = None;
+                        }
                         None if self.ocr_status.take().is_some() => {}
                         None => close = true,
                     }
@@ -616,7 +772,7 @@ impl ShotTool {
                     self.do_pin(ctx);
                     self.close_overlay(ctx, "已贴到桌面最上层（双击关闭）");
                 }
-                "ocr" => self.do_ocr(),
+                "ocr" => self.do_ocr(ctx),
                 other => self.close_overlay(ctx, other),
             }
         } else if close {
@@ -756,6 +912,20 @@ impl ShotTool {
         }
         let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
         let key = |k: egui::Key| ctx.input(|i| i.key_pressed(k));
+        // 识别完文字后：Ctrl+C / Enter 复制框住的字（没框就整段）
+        let ocr_mode = !self.ocr_words.is_empty();
+        if ocr_mode && ((ctrl && key(egui::Key::C)) || key(egui::Key::Enter)) {
+            let picked = self.ocr_picked();
+            let text = self.ocr_text(&picked);
+            if !text.is_empty() {
+                ctx.copy_text(text.clone());
+                self.ocr_status = Some(format!(
+                    "已复制 {} 个字 · 可继续拖动改选 · Esc 返回调整",
+                    text.chars().count()
+                ));
+            }
+            return None;
+        }
         if ctrl && key(egui::Key::C) {
             return Some("copy");
         }

@@ -23,7 +23,7 @@ impl Default for DiffTool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Tag {
     Same,
     Del,

@@ -72,6 +72,14 @@ impl Shot {
 }
 
 /// 编码 PNG。
+/// 从 RGBA 字节造一张 Shot（贴图窗口复制回剪贴板时用）
+pub fn shot_from_rgba(w: usize, h: usize, px: Vec<u8>) -> Result<Shot, String> {
+    if w == 0 || h == 0 || px.len() < w * h * 4 {
+        return Err("图片数据不完整".into());
+    }
+    Ok(Shot { w, h, px })
+}
+
 pub fn encode_png(shot: &Shot) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     {
@@ -644,6 +652,21 @@ pub fn keep_awake(on: bool) {
 
 #[cfg(not(windows))]
 pub fn keep_awake(_on: bool) {}
+
+/// 系统提示音（提醒事项到点时用）：两声短音，比 MessageBox 轻
+#[cfg(windows)]
+pub fn beep() {
+    use windows::Win32::System::Diagnostics::Debug::Beep;
+    unsafe {
+        let _ = Beep(880, 120);
+        let _ = Beep(1180, 160);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn beep() {
+    print!("\x07");
+}
 
 // ---- 非 Windows 占位 -------------------------------------------------------
 

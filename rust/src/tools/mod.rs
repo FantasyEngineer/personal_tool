@@ -13,6 +13,7 @@ pub mod diffx;
 pub mod divmod;
 pub mod generator;
 pub mod hash;
+pub mod imageproc;
 pub mod json;
 pub mod loan;
 pub mod lockscreen;
@@ -20,11 +21,15 @@ pub mod matrix;
 pub mod net;
 pub mod number;
 pub mod ocr;
+pub mod pin;
 pub mod process;
 pub mod regex_tool;
+pub mod reminder;
+pub mod s3;
 pub mod screenshot;
 pub mod text;
 pub mod unit;
+pub mod updater;
 
 pub struct Hub {
     json: json::JsonTool,
@@ -52,6 +57,10 @@ pub struct Hub {
     adb: adb::AdbTool,
     lock: lockscreen::LockTool,
     matrix: matrix::MatrixTool,
+    image: imageproc::ImageTool,
+    reminder: reminder::ReminderTool,
+    s3: s3::S3Tool,
+    update: updater::UpdateTool,
 }
 
 impl Default for Hub {
@@ -82,6 +91,10 @@ impl Default for Hub {
             adb: Default::default(),
             lock: Default::default(),
             matrix: Default::default(),
+            image: Default::default(),
+            reminder: Default::default(),
+            s3: Default::default(),
+            update: Default::default(),
         }
     }
 }
@@ -114,9 +127,22 @@ impl Hub {
             "adb" => self.adb.ui(ui),
             "lockscreen" => self.lock.ui(ui),
             "matrix" => self.matrix.ui(ui),
+            "image" => self.image.ui(ui),
+            "reminder" => self.reminder.ui(ui),
+            "s3" => self.s3.ui(ui),
+            "update" => self.update.ui(ui),
             _ => {
                 ui.label("这个工具还没迁移过来");
             }
         }
+    }
+
+    /// 每帧检查提醒事项，到点返回要弹的内容
+    pub fn poll_reminder(&mut self, ctx: &egui::Context) -> Option<String> {
+        self.reminder.poll(ctx)
+    }
+
+    pub fn snooze_reminder(&mut self, minutes: i64) {
+        self.reminder.snooze(minutes);
     }
 }

@@ -208,6 +208,34 @@ pub const TOOLS: &[Meta] = &[
         tip: "绿色字符雨屏保 · 字号与速度可调",
         keys: &["matrix", "wenzhiyu", "文字雨", "屏保", "字符雨"],
     },
+    Meta {
+        id: "image",
+        name: "图片处理",
+        cat: Cat::Dev,
+        tip: "Base64 互转 · 格式转换 · 缩放压缩 · 贴到最上层",
+        keys: &["image", "tupian", "图片", "压缩", "转换", "水印", "base64"],
+    },
+    Meta {
+        id: "reminder",
+        name: "提醒事项",
+        cat: Cat::Text,
+        tip: "每天 / 工作日 / 每周 / 每月 / 仅一次 · 提示音 · 稍后再说",
+        keys: &["reminder", "tixing", "shixiang", "提醒", "打卡", "定时"],
+    },
+    Meta {
+        id: "s3",
+        name: "对象存储",
+        cat: Cat::Sys,
+        tip: "MinIO / S3 · 列桶与目录 · 上传下载 · 直链 · 删除",
+        keys: &["s3", "minio", "duixiang", "对象存储", "oss", "bucket"],
+    },
+    Meta {
+        id: "update",
+        name: "检查更新",
+        cat: Cat::Sys,
+        tip: "比对 gitee 上的 version.json · 打开下载页",
+        keys: &["update", "gengxin", "更新", "版本", "升级"],
+    },
 ];
 
 pub fn find(id: &str) -> Option<&'static Meta> {

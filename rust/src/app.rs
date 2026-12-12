@@ -18,6 +18,11 @@ pub struct App {
     recent: Vec<String>,
     dark: bool,
     hub: tools::Hub,
+    pins: Vec<tools::pin::PinWin>,
+    tray: Option<crate::tray::Tray>,
+    hot_prev: bool,
+    hot_check: Option<std::time::Instant>,
+    alert: Option<String>,
 }
 
 impl App {
@@ -39,8 +44,25 @@ impl App {
             recent,
             dark,
             hub: tools::Hub::default(),
+            pins: Vec::new(),
+            tray: crate::tray::init(),
+            hot_prev: false,
+            hot_check: None,
+            alert: None,
         };
         app.restyle(&cc.egui_ctx);
+
+        // 调试用：TOOLBOX_PIN=1 启动时贴一张测试图，验证置顶浮窗
+        if std::env::var("TOOLBOX_PIN").is_ok() {
+            let img = image::RgbaImage::from_fn(360, 220, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, 170, 255])
+            });
+            tools::pin::request(
+                &cc.egui_ctx,
+                "贴图测试".to_owned(),
+                &image::DynamicImage::ImageRgba8(img),
+            );
+        }
         app
     }
 
@@ -195,6 +217,8 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.shell(ctx);
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -205,5 +229,104 @@ impl eframe::App for App {
                 Route::Home => self.home(ui),
                 Route::Tool(id) => self.tool_page(ui, ctx, id),
             });
+
+        // 贴图窗口和提醒弹窗画在最外层
+        tools::pin::show(ctx, &mut self.pins);
+        self.alert_window(ctx);
+    }
+}
+
+impl App {
+    /// 托盘、全局热键、提醒轮询、关闭到托盘
+    fn shell(&mut self, ctx: &egui::Context) {
+        // 1) 托盘事件
+        if let Some(tray) = &self.tray {
+            if let Some(ev) = crate::tray::poll(tray) {
+                match ev {
+                    crate::tray::TrayEvent::Open => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    crate::tray::TrayEvent::Shot => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        self.open("screenshot");
+                    }
+                    crate::tray::TrayEvent::Quit => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        // 2) 全局热键 Ctrl+Alt+A，150ms 轮询一次，按键沿触发
+        let now = std::time::Instant::now();
+        let due = self
+            .hot_check
+            .map(|t| now.duration_since(t).as_millis() >= 150)
+            .unwrap_or(true);
+        if due {
+            self.hot_check = Some(now);
+            let down = crate::tray::hotkey_down();
+            if down && !self.hot_prev {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.open("screenshot");
+            }
+            self.hot_prev = down;
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+
+        // 3) 关窗时如果托盘还在，就收进托盘而不是退出
+        if self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // 4) 提醒事项
+        if let Some(title) = self.hub.poll_reminder(ctx) {
+            self.alert = Some(title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
+        // 5) 新贴图请求
+        if let Some(pin) = tools::pin::poll(ctx) {
+            self.pins.push(pin);
+        }
+    }
+
+    fn alert_window(&mut self, ctx: &egui::Context) {
+        let Some(title) = self.alert.clone() else { return };
+        let mut close = false;
+        let mut snooze: Option<i64> = None;
+        egui::Window::new("提醒")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(title).size(18.0).strong());
+                ui.add_space(2.0);
+                widgets::hint(ui, "关掉这一条就不会再重复响");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("知道了").clicked() {
+                        close = true;
+                    }
+                    for m in [5i64, 10, 30] {
+                        if ui.button(format!("{m} 分钟后再说")).clicked() {
+                            snooze = Some(m);
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if let Some(m) = snooze {
+            self.hub.snooze_reminder(m);
+        }
+        if close {
+            self.alert = None;
+        }
     }
 }

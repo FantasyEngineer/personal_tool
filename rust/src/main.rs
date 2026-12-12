@@ -6,6 +6,7 @@ mod config;
 mod fonts;
 mod platform;
 mod tools;
+mod tray;
 mod ui;
 
 fn main() -> eframe::Result<()> {

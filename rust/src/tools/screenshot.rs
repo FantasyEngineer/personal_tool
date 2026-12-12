@@ -1367,49 +1367,11 @@ impl ShotTool {
             if ui.button("显示全部贴图").clicked() {
                 pin::set_hidden_all(false);
             }
-            widgets::hint(ui, "贴图窗口滚轮缩放 · 拖拽移动 · 双击关闭");
+            widgets::hint(ui, "贴图窗口滚轮缩放 · Ctrl+滚轮调透明度 · 拖拽移动 · 双击/Esc 隐藏 · Delete 关闭");
         });
 
         if self.live && self.shot.is_some() {
             self.overlay(ctx);
-        }
-
-        if let Some(last) = &self.last {
-            ui.add_space(8.0);
-            widgets::section(ui, "上次结果");
-            if self.last_tex.is_none() {
-                self.last_tex = Some(ctx.load_texture(
-                    "shot-last",
-                    last.color_image(),
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            if let Some(tex) = &self.last_tex {
-                let size = tex.size_vec2();
-                let scale = (ui.available_width().min(720.0) / size.x)
-                    .min(300.0 / size.y)
-                    .min(1.0);
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    tex.id(),
-                    size * scale,
-                )));
-            }
-            ui.horizontal(|ui| {
-                if ui.button("再复制一次").clicked() {
-                    if let Some(img) = &self.last {
-                        match platform::copy_shot(img) {
-                            Ok(()) => self.msg = "已复制".to_owned(),
-                            Err(e) => self.msg = e,
-                        }
-                    }
-                }
-            });
-        }
-
-        if !self.page_ocr.is_empty() {
-            ui.add_space(8.0);
-            widgets::section(ui, "识别结果");
-            widgets::output(ui, &self.page_ocr, 6);
         }
 
         ui.add_space(12.0);

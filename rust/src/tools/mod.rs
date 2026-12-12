@@ -137,6 +137,11 @@ impl Hub {
         }
     }
 
+    /// 全局热键 / 托盘菜单直达：直接拉起截图遮罩
+    pub fn start_shot(&mut self, ctx: &egui::Context) {
+        self.shot.start_capture(ctx);
+    }
+
     /// 每帧检查提醒事项，到点返回要弹的内容
     pub fn poll_reminder(&mut self, ctx: &egui::Context) -> Option<String> {
         self.reminder.poll(ctx)

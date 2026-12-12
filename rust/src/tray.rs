@@ -1,7 +1,7 @@
 //! 托盘图标 + 全局热键。
 //!
 //! 托盘用 tray-icon（Windows 上自建 message-only 窗口，和 winit 的消息循环共用线程）。
-//! 全局热键不注册系统热键，每帧读一次 GetAsyncKeyState，Ctrl+Alt+A 触发截图。
+//! 全局热键不注册系统热键，后台线程轮询 GetAsyncKeyState，Ctrl+Alt+S 触发截图。
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TrayEvent {
@@ -25,7 +25,7 @@ pub fn init() -> Option<Tray> {
 
     let menu = Menu::new();
     let open = MenuItem::new("打开主界面", true, None);
-    let shot = MenuItem::new("截图（Ctrl+Alt+A）", true, None);
+    let shot = MenuItem::new("截图（Ctrl+Alt+S）", true, None);
     let quit = MenuItem::new("退出", true, None);
     menu.append(&open).ok()?;
     menu.append(&shot).ok()?;
@@ -121,7 +121,7 @@ pub fn poll(_tray: &Tray) -> Option<TrayEvent> {
     None
 }
 
-/// Ctrl+Alt+A：保留给截图
+/// Ctrl+Alt+S：截屏（与原版默认快捷键一致）
 pub fn hotkey_down() -> bool {
-    crate::platform::key_down(0x11) && crate::platform::key_down(0x12) && crate::platform::key_down(0x41)
+    crate::platform::key_down(0x11) && crate::platform::key_down(0x12) && crate::platform::key_down(0x53)
 }

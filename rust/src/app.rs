@@ -5,6 +5,8 @@ use crate::config::{self, Settings};
 use crate::fonts;
 use crate::tools;
 use crate::ui::widgets;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Route {
@@ -20,8 +22,7 @@ pub struct App {
     hub: tools::Hub,
     pins: Vec<tools::pin::PinWin>,
     tray: Option<crate::tray::Tray>,
-    hot_prev: bool,
-    hot_check: Option<std::time::Instant>,
+    hot_flag: Arc<AtomicBool>,
     alert: Option<String>,
 }
 
@@ -38,6 +39,25 @@ impl App {
             .ok()
             .and_then(|v| catalog::TOOLS.iter().find(|m| m.id == v.trim()).map(|m| m.id));
 
+        // 后台线程轮询全局热键，边沿触发后置标志并唤醒本帧；不依赖 egui 的定时重绘
+        let hot_flag = Arc::new(AtomicBool::new(false));
+        {
+            let ctx = cc.egui_ctx.clone();
+            let flag = hot_flag.clone();
+            std::thread::spawn(move || {
+                let mut prev = false;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    let down = crate::tray::hotkey_down();
+                    if down && !prev {
+                        flag.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    }
+                    prev = down;
+                }
+            });
+        }
+
         let app = Self {
             route: start.map(Route::Tool).unwrap_or(Route::Home),
             search: String::new(),
@@ -46,8 +66,7 @@ impl App {
             hub: tools::Hub::default(),
             pins: Vec::new(),
             tray: crate::tray::init(),
-            hot_prev: false,
-            hot_check: None,
+            hot_flag,
             alert: None,
         };
         app.restyle(&cc.egui_ctx);
@@ -251,6 +270,7 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         self.open("screenshot");
+                        self.hub.start_shot(ctx);
                     }
                     crate::tray::TrayEvent::Quit => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -259,22 +279,12 @@ impl App {
             }
         }
 
-        // 2) 全局热键 Ctrl+Alt+A，150ms 轮询一次，按键沿触发
-        let now = std::time::Instant::now();
-        let due = self
-            .hot_check
-            .map(|t| now.duration_since(t).as_millis() >= 150)
-            .unwrap_or(true);
-        if due {
-            self.hot_check = Some(now);
-            let down = crate::tray::hotkey_down();
-            if down && !self.hot_prev {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                self.open("screenshot");
-            }
-            self.hot_prev = down;
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        // 2) 全局热键 Ctrl+Alt+S：后台线程置标志，本帧消费
+        if self.hot_flag.swap(false, Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.open("screenshot");
+            self.hub.start_shot(ctx);
         }
 
         // 3) 关窗时如果托盘还在，就收进托盘而不是退出

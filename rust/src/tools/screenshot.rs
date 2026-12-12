@@ -267,7 +267,10 @@ impl ShotTool {
         }
     }
 
-    fn start_capture(&mut self, ctx: &egui::Context) {
+    pub fn start_capture(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.want_overlay = true;
         if self.prev_size.is_none() {

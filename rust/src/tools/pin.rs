@@ -3,6 +3,20 @@
 use image::DynamicImage;
 use std::sync::{Mutex, OnceLock};
 
+fn hide_all() -> &'static std::sync::atomic::AtomicBool {
+    static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    &HIDDEN
+}
+
+/// 一键隐藏 / 显示全部贴图
+pub fn set_hidden_all(hide: bool) {
+    hide_all().store(hide, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn hidden_all() -> bool {
+    hide_all().load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn queue() -> &'static Mutex<Vec<Request>> {
     static QUEUE: OnceLock<Mutex<Vec<Request>>> = OnceLock::new();
     QUEUE.get_or_init(|| Mutex::new(Vec::new()))
@@ -55,6 +69,9 @@ pub fn poll(_ctx: &egui::Context) -> Option<PinWin> {
 
 /// 逐帧渲染所有贴图窗口，关掉的会被移出列表
 pub fn show(ctx: &egui::Context, pins: &mut Vec<PinWin>) {
+    if hidden_all() {
+        return;
+    }
     for pin in pins.iter_mut() {
         if pin.tex.is_none() {
             pin.tex = Some(ctx.load_texture(
@@ -91,6 +108,17 @@ pub fn show(ctx: &egui::Context, pins: &mut Vec<PinWin>) {
                         );
                         if resp.dragged() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if resp.hovered() {
+                            let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+                            if scroll.abs() > 0.1 {
+                                let f = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                                pin.size = egui::vec2(
+                                    (pin.size.x * f).clamp(80.0, 3000.0),
+                                    (pin.size.y * f).clamp(60.0, 3000.0),
+                                );
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(pin.size));
+                            }
                         }
                         if resp.double_clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

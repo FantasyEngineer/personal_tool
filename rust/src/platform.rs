@@ -171,7 +171,7 @@ fn stitch_append(dst: &mut Shot, next: &Shot) -> usize {
 mod win {
     use super::Shot;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
@@ -188,6 +188,7 @@ mod win {
         SRCCOPY,
     };
     use windows::Win32::System::DataExchange::{
+        GetClipboardData,
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -362,6 +363,70 @@ mod win {
             } else {
                 Err("写入剪贴板失败".into())
             }
+        }
+    }
+
+    /// 读剪贴板里的图片（CF_DIB，支持 24/32 位未压缩），拿不到就报错。
+    pub fn clipboard_image() -> Result<Shot, String> {
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return Err("打开剪贴板失败（可能被别的程序占用）".into());
+            }
+            let out = (|| -> Result<Shot, String> {
+                // CF_DIB = 8
+                let h = GetClipboardData(8).map_err(|_| "剪贴板里没有图片".to_string())?;
+                let ptr = GlobalLock(HGLOBAL(h.0)) as *const u8;
+                if ptr.is_null() {
+                    return Err("锁定剪贴板内存失败".into());
+                }
+                let rd_u32 = |off: usize| -> u32 {
+                    let mut b = [0u8; 4];
+                    std::ptr::copy_nonoverlapping(ptr.add(off), b.as_mut_ptr(), 4);
+                    u32::from_le_bytes(b)
+                };
+                let rd_u16 = |off: usize| -> u16 {
+                    let mut b = [0u8; 2];
+                    std::ptr::copy_nonoverlapping(ptr.add(off), b.as_mut_ptr(), 2);
+                    u16::from_le_bytes(b)
+                };
+                let hdr = rd_u32(0) as usize;
+                let w = rd_u32(4) as i32;
+                let raw_h = rd_u32(8) as i32;
+                let bpp = rd_u16(14) as usize;
+                let comp = rd_u32(16);
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+                if w <= 0 || raw_h == 0 {
+                    return Err("剪贴板图片尺寸异常".into());
+                }
+                let top_down = raw_h < 0;
+                let hh = raw_h.unsigned_abs() as usize;
+                let ww = w as usize;
+                if bpp != 24 && bpp != 32 {
+                    return Err(format!("暂不支持 {bpp} 位剪贴板位图"));
+                }
+                if comp != 0 {
+                    return Err("暂不支持压缩格式的剪贴板位图".into());
+                }
+                let stride = (ww * bpp / 8 + 3) & !3;
+                let base = hdr.max(40);
+                let mut shot = Shot::new(ww, hh);
+                for y in 0..hh {
+                    let src_row = if top_down { y } else { hh - 1 - y };
+                    let row = ptr.add(base + src_row * stride);
+                    for x in 0..ww {
+                        let s = row.add(x * bpp / 8);
+                        let (b, g, r) = (*s, *s.add(1), *s.add(2));
+                        let i = (y * ww + x) * 4;
+                        shot.px[i] = r;
+                        shot.px[i + 1] = g;
+                        shot.px[i + 2] = b;
+                        shot.px[i + 3] = 255;
+                    }
+                }
+                Ok(shot)
+            })();
+            let _ = CloseClipboard();
+            out
         }
     }
 
@@ -629,7 +694,7 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-        capture_full, capture_rect, capture_window, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png,
+        capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png,
         restore_own_window,
         window_title,
         virtual_rect, wheel_at, window_at_point, WinInfo,

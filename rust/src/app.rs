@@ -6,8 +6,8 @@ use crate::fonts;
 use crate::platform::{self, SysStat};
 use crate::tools;
 use crate::tools::updater;
+use crate::ui::theme::{self, Pal};
 use crate::ui::widgets;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -23,6 +23,10 @@ pub struct App {
     route: Route,
     search: String,
     recent: Vec<String>,
+    /// 搜索过 / 打开过的关键词，历史面板第二页
+    searches: Vec<String>,
+    /// 0=最近使用 1=搜索记录
+    hist: u8,
     dark: bool,
     hub: tools::Hub,
     pins: Vec<tools::pin::PinWin>,
@@ -53,7 +57,9 @@ impl App {
 
         let settings = config::load();
         let dark = settings.dark.unwrap_or(false);
-        let recent = settings.recent.clone();
+        let mut recent = settings.recent.clone();
+        recent.truncate(24);
+        let searches = settings.searches.clone();
 
         // 便于调试/截图：TOOLBOX_OPEN=screenshot 直接开某个工具
         let start = std::env::var("TOOLBOX_OPEN")
@@ -76,6 +82,8 @@ impl App {
             route: start.map(Route::Tool).unwrap_or(Route::Home),
             search: String::new(),
             recent,
+            searches,
+            hist: 0,
             dark,
             hub: tools::Hub::default(),
             pins: Vec::new(),
@@ -115,12 +123,22 @@ impl App {
     }
 
     fn restyle(&self, ctx: &egui::Context) {
+        let pal = Pal::of(self.dark);
         let mut style = (*ctx.style()).clone();
         style.visuals = if self.dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
+        style.visuals.panel_fill = pal.page;
+        style.visuals.window_fill = pal.card;
+        style.visuals.extreme_bg_color = if self.dark {
+            egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+        } else {
+            egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        };
+        style.visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1.0, pal.border);
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
         style.spacing.interact_size.y = 26.0;
@@ -130,6 +148,7 @@ impl App {
     fn persist(&self) {
         config::save(&Settings {
             recent: self.recent.clone(),
+            searches: self.searches.clone(),
             dark: Some(self.dark),
         });
     }
@@ -137,7 +156,8 @@ impl App {
     fn open(&mut self, id: &'static str) {
         self.recent.retain(|x| x != id);
         self.recent.insert(0, id.to_owned());
-        self.recent.truncate(12);
+        self.recent.truncate(24);
+        self.remember_search();
         self.persist();
         self.route = Route::Tool(id);
     }
@@ -160,95 +180,223 @@ impl App {
     fn remember(&mut self, id: &str) {
         self.recent.retain(|x| x != id);
         self.recent.insert(0, id.to_owned());
-        self.recent.truncate(12);
+        self.recent.truncate(24);
+        self.remember_search();
         self.persist();
     }
 
-    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut pick: Option<&'static str> = None;
+    /// 带搜索词点开工具时，把这次关键词收进「搜索记录」
+    fn remember_search(&mut self) {
+        let q = self.search.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        self.searches.retain(|x| x != &q);
+        self.searches.insert(0, q);
+        self.searches.truncate(24);
+    }
 
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("系统工具箱").size(24.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(if self.dark { "浅色" } else { "深色" }).clicked() {
-                    self.dark = !self.dark;
-                    self.persist();
-                    self.restyle(ctx);
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = Pal::of(self.dark);
+        let mut pick: Option<&'static str> = None;
+        let mut submit = false;
+
+        // ---- 搜索框 ----
+        theme::panel_pad(ui, &pal, (14.0, 8.0, 14.0, 8.0), |ui| {
+            ui.horizontal(|ui| {
+                let right = if self.search.is_empty() { 0.0 } else { 26.0 };
+                let width = (ui.available_width() - right).max(120.0);
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .frame(false)
+                        .font(egui::FontId::proportional(13.0))
+                        .margin(egui::vec2(2.0, 5.0))
+                        .hint_text(
+                            egui::RichText::new("搜索工具、功能或拼音 · 唯一结果按 Enter 打开")
+                                .size(13.0)
+                                .color(pal.muted),
+                        )
+                        .desired_width(width)
+                        .text_color(pal.text),
+                );
+                if (te.has_focus() || te.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    submit = true;
+                }
+                if !self.search.is_empty() {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("×").size(14.0)).frame(false))
+                        .on_hover_text("清空")
+                        .clicked()
+                    {
+                        self.search.clear();
+                    }
                 }
             });
         });
-        widgets::hint(ui, "全部本地运行，不联网、不上传");
+
         ui.add_space(10.0);
 
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("搜索工具：json / 时间戳 / 二维码 / yanse …")
-                    .desired_width(ui.available_width() - 70.0),
-            );
-            if ui.button("清空").clicked() {
-                self.search.clear();
-            }
-        });
-        ui.add_space(8.0);
+        // ---- 最近使用 / 搜索记录 ----
+        theme::panel_pad(ui, &pal, (14.0, 8.0, 14.0, 10.0), |ui| {
+            ui.horizontal(|ui| {
+                if theme::tab(ui, &pal, "最近使用", self.hist == 0).clicked() {
+                    self.hist = 0;
+                }
+                ui.add_space(4.0);
+                if theme::tab(ui, &pal, "搜索记录", self.hist == 1).clicked() {
+                    self.hist = 1;
+                }
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.search.trim().is_empty() && !self.recent.is_empty() {
-                    widgets::section(ui, "最近使用");
-                    ui.horizontal_wrapped(|ui| {
-                        let ids = self.recent.clone();
-                        for id in ids {
-                            if let Some(meta) = catalog::find(&id) {
-                                if ui
-                                    .add_sized(
-                                        [150.0, 34.0],
-                                        egui::Button::new(egui::RichText::new(meta.name).size(13.0)),
-                                    )
-                                    .on_hover_text(meta.tip)
-                                    .clicked()
-                                {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let total = if self.hist == 0 {
+                        self.recent.len()
+                    } else {
+                        self.searches.len()
+                    };
+                    if total > 0 {
+                        let label = format!("全部 {total}");
+                        theme::link_menu(ui, &pal, &label, |ui| {
+                            let items: Vec<String> = if self.hist == 0 {
+                                self.recent
+                                    .iter()
+                                    .map(|id| catalog::name_of(id).to_owned())
+                                    .collect()
+                            } else {
+                                self.searches.clone()
+                            };
+                            for (i, item) in items.iter().enumerate() {
+                                if ui.button(item).clicked() {
+                                    if self.hist == 0 {
+                                        if let Some(meta) = catalog::find(&self.recent[i]) {
+                                            pick = Some(meta.id);
+                                        }
+                                    } else {
+                                        self.search = item.clone();
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("清空记录").clicked() {
+                                if self.hist == 0 {
+                                    self.recent.clear();
+                                } else {
+                                    self.searches.clear();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            let recent_ids = self.recent.clone();
+            let searches = self.searches.clone();
+            let empty = if self.hist == 0 {
+                recent_ids.is_empty()
+            } else {
+                searches.is_empty()
+            };
+            if empty {
+                widgets::hint(
+                    ui,
+                    if self.hist == 0 {
+                        "用过的工具会出现在这里"
+                    } else {
+                        "搜过的关键词会出现在这里"
+                    },
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    if self.hist == 0 {
+                        for id in &recent_ids {
+                            if let Some(meta) = catalog::find(id) {
+                                if theme::chip(ui, &pal, meta.name).clicked() {
                                     pick = Some(meta.id);
                                 }
                             }
                         }
-                    });
-                    ui.add_space(8.0);
-                }
+                    } else {
+                        for kw in &searches {
+                            if theme::chip(ui, &pal, kw).clicked() {
+                                self.search = kw.clone();
+                            }
+                        }
+                    }
+                });
+            }
+        });
 
+        ui.add_space(10.0);
+
+        // ---- 分类卡片 ----
+        let mut shown = 0usize;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 for cat in Cat::ALL {
-                    let list: Vec<&Meta> = catalog::TOOLS
-                        .iter()
+                    let list: Vec<&Meta> = catalog::listed()
                         .filter(|m| m.cat == cat && catalog::matches(m, &self.search))
                         .collect();
                     if list.is_empty() {
                         continue;
                     }
-                    widgets::section(ui, cat.name());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                        for meta in list {
-                            let button =
-                                egui::Button::new(egui::RichText::new(meta.name).size(14.0))
-                                    .min_size(egui::vec2(164.0, 52.0));
-                            if ui.add(button).on_hover_text(meta.tip).clicked() {
-                                pick = Some(meta.id);
+                    shown += list.len();
+
+                    theme::panel(ui, &pal, |ui| {
+                        ui.label(
+                            egui::RichText::new(cat.name())
+                                .size(12.5)
+                                .strong()
+                                .color(pal.title),
+                        );
+                        ui.add_space(8.0);
+
+                        let gap = 8.0;
+                        let avail = ui.available_width();
+                        let cols = (((avail + gap) / (96.0 + gap)).floor() as usize).max(1);
+                        let cell =
+                            (avail - gap * (cols - 1) as f32) / cols as f32;
+                        for (row, chunk) in list.chunks(cols).enumerate() {
+                            if row > 0 {
+                                ui.add_space(gap);
                             }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for meta in chunk {
+                                    if theme::tool_button(ui, &pal, meta.name, cell)
+                                        .on_hover_text(meta.tip)
+                                        .clicked()
+                                    {
+                                        pick = Some(meta.id);
+                                    }
+                                }
+                            });
                         }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
                 }
 
-                if catalog::TOOLS
-                    .iter()
-                    .all(|m| !catalog::matches(m, &self.search))
-                {
-                    ui.add_space(20.0);
-                    widgets::hint(ui, "没有匹配的工具，换个关键词试试");
+                if shown == 0 {
+                    theme::panel(ui, &pal, |ui| {
+                        widgets::hint(ui, "没有匹配的工具，换个关键词试试");
+                    });
                 }
+                ui.add_space(4.0);
             });
+
+        // Enter 只开唯一结果（和原版一致）
+        if submit {
+            let hits: Vec<&Meta> = catalog::listed()
+                .filter(|m| catalog::matches(m, &self.search))
+                .collect();
+            if hits.len() == 1 {
+                pick = Some(hits[0].id);
+            }
+        }
 
         if let Some(id) = pick {
             self.activate(id, ctx);
@@ -256,26 +404,47 @@ impl App {
     }
 
     fn tool_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id: &'static str) {
+        let pal = Pal::of(self.dark);
         let meta = catalog::find(id);
-        ui.horizontal(|ui| {
-            if ui.button("← 返回").clicked() {
-                self.route = Route::Home;
-            }
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(catalog::name_of(id)).size(20.0).strong());
-            if let Some(meta) = meta {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    widgets::hint(ui, meta.tip);
-                });
-            }
-        });
-        ui.separator();
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.hub.show(id, ui, ctx);
+        let frame = egui::Frame::none()
+            .fill(pal.card)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .rounding(egui::Rounding::same(10.0))
+            .inner_margin(egui::Margin::symmetric(16.0, 14.0));
+
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(ui.available_height());
+
+            ui.horizontal(|ui| {
+                if theme::bar_button(ui, &pal, "← 返回").clicked() {
+                    self.route = Route::Home;
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(catalog::name_of(id))
+                        .size(17.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                if let Some(meta) = meta {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        widgets::hint(ui, meta.tip);
+                    });
+                }
             });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.hub.show(id, ui, ctx);
+                });
+        });
     }
 
     // ---------------- 底部状态栏 ----------------
@@ -293,6 +462,7 @@ impl App {
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let pal = Pal::of(self.dark);
         self.refresh_sys();
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
@@ -303,25 +473,44 @@ impl App {
             0.0
         };
 
+        // 顶边细线，和页面分开
+        let rect = ui.max_rect();
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top(),
+            egui::Stroke::new(1.0, pal.border),
+        );
+
         ui.add_space(2.0);
         ui.horizontal(|ui| {
+            let small = |t: String| {
+                egui::RichText::new(t)
+                    .size(12.0)
+                    .color(pal.muted)
+            };
+
             // CPU
             let cpu = ui
-                .add(egui::Label::new(format!("CPU {:.0}%", self.sys.cpu)).sense(egui::Sense::click()))
+                .add(
+                    egui::Label::new(small(format!("CPU {:.0}%", self.sys.cpu)))
+                        .sense(egui::Sense::click()),
+                )
                 .on_hover_text("点击打开任务管理器");
             if cpu.clicked() {
                 let _ = std::process::Command::new("taskmgr").spawn();
             }
 
+            ui.add_space(6.0);
+
             // 内存
             let mem = ui
                 .add(
-                    egui::Label::new(format!(
-                        "内存 {:.0}%  {:.1}/{:.1} GB",
-                        mem_pct,
+                    egui::Label::new(small(format!(
+                        "内存 {:.1} / {:.1} GB ({:.0}%)",
                         gb(self.sys.mem_used),
-                        gb(self.sys.mem_total)
-                    ))
+                        gb(self.sys.mem_total),
+                        mem_pct
+                    )))
                     .sense(egui::Sense::click()),
                 )
                 .on_hover_text("点击打开任务管理器");
@@ -331,17 +520,19 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // 检查更新
-                if ui
-                    .add_enabled(!self.upd_busy, egui::Button::new("检查更新").small())
-                    .on_hover_text("拉 Gitee 上的 version.json 比对版本")
+                if theme::bar_button(ui, &pal, "检查更新")
+                    .on_hover_text("比对线上的 version.json")
                     .clicked()
+                    && !self.upd_busy
                 {
                     self.check_update(ctx);
                 }
+                ui.add_space(4.0);
                 // 设置
-                if ui.add(egui::Button::new("设置").small()).clicked() {
+                if theme::bar_button(ui, &pal, "设置").clicked() {
                     self.show_settings = true;
                 }
+                ui.add_space(6.0);
                 // IP
                 let label = if self
                     .ip_copied_at
@@ -353,7 +544,12 @@ impl App {
                     format!("IP: {}", self.ip)
                 };
                 let ip = ui
-                    .add(egui::Label::new(label).sense(egui::Sense::click()))
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(label).size(12.0).color(pal.muted),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
                     .on_hover_text("点击复制本机内网 IP");
                 if ip.clicked() {
                     ctx.copy_text(self.ip.clone());
@@ -362,6 +558,7 @@ impl App {
                 }
 
                 if !self.upd_msg.is_empty() {
+                    ui.add_space(6.0);
                     widgets::hint(ui, &self.upd_msg);
                 }
             });
@@ -420,11 +617,16 @@ impl App {
             return;
         }
         let mut open = true;
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(Pal::of(self.dark).card)
+            .rounding(10.0)
+            .inner_margin(egui::Margin::same(16.0));
         egui::Window::new("设置")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .frame(frame)
+            .default_width(460.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 widgets::section(ui, "外观");
@@ -514,15 +716,22 @@ impl eframe::App for App {
         self.poll_update(ctx);
 
         if matches!(self.route, Route::Home) {
-            egui::TopBottomPanel::bottom("bottom-bar").show(ctx, |ui| {
-                self.bottom_bar(ui, ctx);
-            });
+            let pal = Pal::of(self.dark);
+            egui::TopBottomPanel::bottom("bottom-bar")
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bar_bg)
+                        .inner_margin(egui::Margin::symmetric(18.0, 5.0)),
+                )
+                .show(ctx, |ui| {
+                    self.bottom_bar(ui, ctx);
+                });
         }
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(ctx.style().visuals.panel_fill)
+                    .fill(Pal::of(self.dark).page)
                     .inner_margin(egui::Margin::symmetric(18.0, 14.0)),
             )
             .show(ctx, |ui| match self.route.clone() {
@@ -570,8 +779,7 @@ impl App {
                 crate::tray::TrayEvent::Quit => {
                     // 先 drop 托盘图标再退出，否则任务栏会留下一个点不动的幽灵图标
                     let _ = self.tray.take();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    std::process::exit(0);
+                    crate::platform::exit_now(0);
                 }
             }
         }

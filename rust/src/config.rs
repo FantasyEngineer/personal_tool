@@ -8,6 +8,8 @@ pub struct Settings {
     #[serde(default)]
     pub recent: Vec<String>,
     #[serde(default)]
+    pub searches: Vec<String>,
+    #[serde(default)]
     pub dark: Option<bool>,
 }
 

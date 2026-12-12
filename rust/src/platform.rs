@@ -184,7 +184,7 @@ mod win {
         WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SW_RESTORE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TRANSPARENT,
     };
-    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::System::Threading::{ExitProcess, GetCurrentProcessId};
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject,
         GetDIBits, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
@@ -757,6 +757,11 @@ mod win {
         }
     }
 
+    /// 退出：走 ExitProcess，避免托盘线程卡在清理里把进程拖住
+    pub fn exit_now(code: i32) -> ! {
+        unsafe { ExitProcess(code as u32) }
+    }
+
     /// 直接把自己最小化：滚动长截图时必须让目标窗口接管滚轮
     pub fn minimize_own_window() {
         unsafe {
@@ -857,10 +862,10 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-        capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png, ocr_png_words, OcrWord,
-        restore_own_window, own_window_rect, own_window_normal, own_window_fullscreen,
+        capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png, ocr_png_words,
+        restore_own_window, own_window_rect, own_window_normal,
         minimize_own_window, hide_own_window, show_own_window, set_clipboard_text, window_title,
-        virtual_rect, wheel_at, window_at_point, WinInfo,
+        virtual_rect, wheel_at, exit_now,
     };
 
 /// 防黑屏 / 防休眠：on=true 时保持屏幕常亮，on=false 恢复系统默认
@@ -970,6 +975,11 @@ pub fn hide_own_window() {}
 
 #[cfg(not(windows))]
 pub fn show_own_window() {}
+
+#[cfg(not(windows))]
+pub fn exit_now(code: i32) -> ! {
+    std::process::exit(code)
+}
 
 #[cfg(not(windows))]
 pub fn own_window_fullscreen(_x: i32, _y: i32, _w: i32, _h: i32) {}

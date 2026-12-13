@@ -37,10 +37,10 @@ struct PageTabs {
 }
 
 impl PageTabs {
-    fn new(title: &str) -> Self {
+    fn new(base: &str) -> Self {
         Self {
             tabs: vec![PageTab {
-                title: title.to_owned(),
+                title: format!("{base} 1"),
                 hub: tools::Hub::default(),
             }],
             active: 0,
@@ -111,6 +111,7 @@ impl App {
         let mut recent = settings.recent.clone();
         recent.truncate(24);
         let searches = settings.searches.clone();
+        config::load_hidden(&settings.hidden);
 
         // 便于调试/截图：TOOLBOX_OPEN=screenshot 直接开某个工具
         let start = std::env::var("TOOLBOX_OPEN")
@@ -160,6 +161,13 @@ impl App {
         // 调试用：TOOLBOX_SHOT=1 启动即拉起截图遮罩
         if std::env::var("TOOLBOX_SHOT").is_ok() {
             app.hub.start_shot(&cc.egui_ctx);
+        }
+
+        // 调试用：TOOLBOX_AUTO=fakelock / colorpick 启动即铺满全屏（截图核对用）
+        match std::env::var("TOOLBOX_AUTO").unwrap_or_default().as_str() {
+            "fakelock" => app.hub.start_fake_lock(&cc.egui_ctx),
+            "colorpick" => app.hub.start_pick(&cc.egui_ctx),
+            _ => {}
         }
 
         // 调试用：TOOLBOX_PIN=1 启动时贴一张测试图，验证置顶浮窗
@@ -248,6 +256,7 @@ impl App {
             recent: self.recent.clone(),
             searches: self.searches.clone(),
             dark: Some(self.dark),
+            hidden: config::hidden_list(),
         });
     }
 
@@ -270,6 +279,14 @@ impl App {
             "longshot" => {
                 self.remember(id);
                 self.hub.start_long_shot(ctx);
+            }
+            "colorpick" => {
+                self.remember(id);
+                self.hub.start_pick(ctx);
+            }
+            "fakelock" => {
+                self.remember(id);
+                self.hub.start_fake_lock(ctx);
             }
             _ => self.open(id),
         }
@@ -437,7 +454,7 @@ impl App {
             .show(ui, |ui| {
                 for cat in Cat::ALL {
                     let list: Vec<&Meta> = catalog::listed()
-                        .filter(|m| m.cat == cat && catalog::matches(m, &self.search))
+                        .filter(|m| m.cat == cat && !crate::config::is_hidden(m.id) && catalog::matches(m, &self.search))
                         .collect();
                     if list.is_empty() {
                         continue;
@@ -489,7 +506,7 @@ impl App {
         // Enter 只开唯一结果（和原版一致）
         if submit {
             let hits: Vec<&Meta> = catalog::listed()
-                .filter(|m| catalog::matches(m, &self.search))
+                .filter(|m| !crate::config::is_hidden(m.id) && catalog::matches(m, &self.search))
                 .collect();
             if hits.len() == 1 {
                 pick = Some(hits[0].id);
@@ -507,7 +524,7 @@ impl App {
         if is_tabbed {
             self.page_tabs
                 .entry(id)
-                .or_insert_with(|| PageTabs::new(catalog::name_of(id)));
+                .or_insert_with(|| PageTabs::new("JSON"));
         }
 
         let mut back = false;
@@ -660,7 +677,7 @@ impl App {
                 match a {
                     TabAct::Switch(i) => set.active = i,
                     TabAct::Add => {
-                        let title = set.next_title(catalog::name_of(id));
+                        let title = set.next_title("JSON");
                         set.tabs.push(PageTab {
                             title,
                             hub: tools::Hub::default(),
@@ -956,6 +973,22 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 单页里的 panic（数据异常、索引越界等）只记日志，不让整个程序消失
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame_ui(ctx)));
+        if res.is_err() {
+            let n = PANIC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n > 8 {
+                crate::platform::exit_now(1);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+static PANIC_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+impl App {
+    fn frame_ui(&mut self, ctx: &egui::Context) {
         self.shell(ctx);
         self.poll_update(ctx);
 
@@ -985,6 +1018,7 @@ impl eframe::App for App {
 
         // 贴图窗口、提醒弹窗、设置窗口画在最外层
         self.hub.tick(ctx);
+        self.hub.tick_overlays(ctx);
         tools::pin::show(ctx, &mut self.pins);
         self.alert_window(ctx);
         self.settings_window(ctx);

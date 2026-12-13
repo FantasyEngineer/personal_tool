@@ -31,6 +31,7 @@ png = "0.17"
 serde_yaml = "0.9"
 quick-xml = "0.36"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif"] }
+barcoders = "2.0.0"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.19"
@@ -61,4 +62,4 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+panic = "unwind"

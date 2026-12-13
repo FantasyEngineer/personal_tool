@@ -5,6 +5,7 @@ pub mod chmod;
 pub mod cheatsheet;
 pub mod codec;
 pub mod color;
+pub mod config;
 pub mod crypto;
 pub mod cron;
 pub mod dataformat;
@@ -21,6 +22,8 @@ pub mod matrix;
 pub mod net;
 pub mod number;
 pub mod ocr;
+pub mod fakelock;
+pub mod picker;
 pub mod pin;
 pub mod process;
 pub mod regex_tool;
@@ -61,6 +64,9 @@ pub struct Hub {
     reminder: reminder::ReminderTool,
     s3: s3::S3Tool,
     update: updater::UpdateTool,
+    cfg: config::ConfigTool,
+    picker: picker::PickerTool,
+    flock: fakelock::FakeLock,
 }
 
 impl Default for Hub {
@@ -95,6 +101,9 @@ impl Default for Hub {
             reminder: Default::default(),
             s3: Default::default(),
             update: Default::default(),
+            cfg: Default::default(),
+            picker: Default::default(),
+            flock: Default::default(),
         }
     }
 }
@@ -131,10 +140,34 @@ impl Hub {
             "reminder" => self.reminder.ui(ui),
             "s3" => self.s3.ui(ui),
             "update" => self.update.ui(ui),
+            "config" => self.cfg.ui(ui),
+            "colorpick" => self.picker.ui(ui, ctx),
+            "fakelock" => self.flock.ui(ui, ctx),
             _ => {
                 ui.label("这个工具还没迁移过来");
             }
         }
+    }
+
+    /// 取色器：铺满全屏的放大镜取色
+    pub fn start_pick(&mut self, ctx: &egui::Context) {
+        self.picker.start(ctx);
+    }
+
+    /// 模拟锁屏：铺满全屏、点两下解锁
+    pub fn start_fake_lock(&mut self, ctx: &egui::Context) {
+        self.flock.start(ctx);
+    }
+
+    /// 取色器 / 模拟锁屏正在铺满全屏：外壳这时只画遮罩，别画首页
+    pub fn overlay_active(&self) -> bool {
+        self.picker.active() || self.flock.active()
+    }
+
+    /// 取色器 / 模拟锁屏的每帧驱动（它们自己画全屏遮罩）
+    pub fn tick_overlays(&mut self, ctx: &egui::Context) {
+        self.picker.tick(ctx);
+        self.flock.tick(ctx);
     }
 
     /// 全局热键 / 托盘菜单直达：直接拉起截图遮罩

@@ -11,6 +11,34 @@ mod tray;
 mod ui;
 
 fn main() -> eframe::Result<()> {
+    // 崩溃日志：release 用 panic=abort，界面会直接消失，这里把原因落到 %TEMP%\toolbox-panic.log
+    {
+        use std::io::Write;
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let path = std::env::temp_dir().join("toolbox-panic.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let loc = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "?".into());
+                let msg = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "非字符串 panic".into());
+                let _ = writeln!(f, "[{at}] {loc}\n  {msg}\n");
+            }
+            prev(info);
+        }));
+    }
+
     // 隐藏的自检入口：toolbox-rs.exe --selftest
     // 抓一张全屏存到 %TEMP%，顺手跑一遍剪贴板和 OCR，把结果写进 tb-selftest.txt。
     if std::env::args().any(|a| a == "--selftest") {
@@ -39,11 +67,23 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "系统工具箱",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
+    );
+    if let Err(e) = &res {
+        let _ = std::fs::write(
+            std::env::temp_dir().join("toolbox-panic.log"),
+            format!("eframe run_native 失败: {e}\n"),
+        );
+        rfd::MessageDialog::new()
+            .set_title("系统工具箱启动失败")
+            .set_description(format!("{e}\n\n日志：%TEMP%\\toolbox-panic.log"))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+    res
 }
 
 fn selftest() {

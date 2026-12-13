@@ -394,6 +394,29 @@ mod win {
         }
     }
 
+    /// 读剪贴板里的纯文本（CF_UNICODETEXT），拿不到就返回空串。
+    pub fn clipboard_text() -> String {
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return String::new();
+            }
+            let mut out = String::new();
+            if let Ok(h) = GetClipboardData(13) {
+                let ptr = GlobalLock(HGLOBAL(h.0));
+                if !ptr.is_null() {
+                    let wide = ptr as *const u16;
+                    let mut len = 0usize;
+                    while *wide.add(len) != 0 {
+                        len += 1;
+                    }
+                    out = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+                    let _ = GlobalUnlock(HGLOBAL(h.0));
+                }
+            }
+            let _ = CloseClipboard();
+            out
+        }
+    }
     /// 读剪贴板里的图片（CF_DIB，支持 24/32 位未压缩），拿不到就报错。
     pub fn clipboard_image() -> Result<Shot, String> {
         unsafe {
@@ -745,6 +768,8 @@ mod win {
             if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
                 let mut r = RECT::default();
                 if GetWindowRect(h, &mut r).is_ok() {
+                    *self::parked_rect().lock().unwrap() =
+                        Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
                     let _ = SetWindowPos(
                         h,
                         HWND_TOPMOST,
@@ -757,6 +782,28 @@ mod win {
                 }
             }
         }
+    }
+
+    /// 把挪走的窗口摆回原位（park_own_window 的逆操作）
+    pub fn unpark_own_window() {
+        unsafe {
+            if let Ok(h) = FindWindowW(PCWSTR::null(), w!("系统工具箱")) {
+                let saved = *self::parked_rect().lock().unwrap();
+                if let Some((x, y, w, h2)) = saved {
+                    let _ = SetWindowPos(h, HWND_TOPMOST, x, y, w, h2, SWP_NOACTIVATE);
+                    let _ = SetWindowPos(h, HWND_NOTOPMOST, x, y, w, h2, SWP_SHOWWINDOW);
+                } else {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
+    fn parked_rect() -> &'static std::sync::Mutex<Option<(i32, i32, i32, i32)>> {
+        static R: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32, i32, i32)>>> =
+            std::sync::OnceLock::new();
+        R.get_or_init(|| std::sync::Mutex::new(None))
     }
 
     /// 关闭本窗口的 DWM 过渡动画，保留备用
@@ -926,8 +973,8 @@ mod win {
 pub use win::{
         capture_full, capture_rect, capture_window, clipboard_image, copy_shot, cursor_hwnd, cursor_pos, key_down, list_windows, ocr_png, ocr_png_words,
         restore_own_window, own_window_rect, own_window_normal,
-        minimize_own_window, hide_own_window, show_own_window, set_clipboard_text, window_title,
-        virtual_rect, wheel_at, exit_now, disable_window_animation, park_own_window,
+        minimize_own_window, hide_own_window, show_own_window, set_clipboard_text, clipboard_text, window_title,
+        virtual_rect, wheel_at, exit_now, disable_window_animation, park_own_window, unpark_own_window,
         own_window_fullscreen, force_foreground,
     };
 
@@ -984,6 +1031,11 @@ pub fn capture_rect(_x: i32, _y: i32, _w: i32, _h: i32) -> Result<Shot, String> 
 #[cfg(not(windows))]
 pub fn set_clipboard_text(_s: &str) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_text() -> String {
+    String::new()
 }
 
 #[cfg(not(windows))]

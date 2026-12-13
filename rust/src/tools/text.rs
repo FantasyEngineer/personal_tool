@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct TextTool {
+    tab: usize,
+    diff: crate::tools::diffx::DiffTool,
     input: String,
     output: String,
     naming_input: String,
@@ -15,6 +17,18 @@ impl TextTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+        let mut idx = self.tab;
+        if idx == 1 {
+            self.diff.ui(ui);
+        } else {
+            self.process_ui(ui);
+        }
+        crate::ui::theme::bottom_tabs(ui, &pal, &["处理与统计", "文本对比"], &mut idx);
+        self.tab = idx;
+    }
+
+    fn process_ui(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
 
         ui.label(RichText::new("输入").size(13.0));

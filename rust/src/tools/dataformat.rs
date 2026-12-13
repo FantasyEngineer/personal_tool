@@ -1,5 +1,5 @@
 use crate::ui::widgets;
-use egui::Ui;
+use egui::{RichText, Ui};
 use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,7 @@ impl Fmt {
 }
 
 pub struct DataFormatTool {
+    tab: usize,
     input: String,
     output: String,
     from: Option<Fmt>,
@@ -32,6 +33,7 @@ pub struct DataFormatTool {
 impl Default for DataFormatTool {
     fn default() -> Self {
         Self {
+            tab: 0,
             input: String::new(),
             output: String::new(),
             from: None,
@@ -276,95 +278,147 @@ fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
-
 impl DataFormatTool {
     pub fn ui(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
+        let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+        let mut idx = self.tab;
+        let body_h = (crate::ui::theme::body_height() - 52.0).max(180.0);
+        let col_w = ((ui.available_width() - 14.0) / 2.0).max(200.0);
+        let box_h = (body_h - 56.0).max(120.0);
 
-        ui.horizontal(|ui| {
-            ui.label("来源");
-            let from_text = match self.from {
-                None => "自动识别",
-                Some(f) => f.name(),
-            };
-            egui::ComboBox::from_id_salt("df-from")
-                .selected_text(from_text)
-                .width(100.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.from, None, "自动识别");
-                    for f in Fmt::ALL {
-                        ui.selectable_value(&mut self.from, Some(f), f.name());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+
+            // 左：输入
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.horizontal(|ui| {
+                        let title = if idx == 0 { "输入 XML" } else { "输入内容" };
+                        ui.label(RichText::new(title).size(12.0).strong().color(pal.ink));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let label = if idx == 0 { "格式化" } else { "转换" };
+                            if crate::ui::theme::primary_button(ui, &pal, label, 70.0).clicked() {
+                                if idx == 0 {
+                                    self.from = Some(Fmt::Xml);
+                                    self.to = Fmt::Xml;
+                                }
+                                self.convert();
+                            }
+                        });
+                    });
+                    if idx == 1 {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("来源").size(12.0).color(pal.ink));
+                            egui::ComboBox::from_id_salt("df-from")
+                                .selected_text(match self.from {
+                                    None => "自动识别",
+                                    Some(f) => f.name(),
+                                })
+                                .width(96.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.from, None, "自动识别");
+                                    for f in [Fmt::Json, Fmt::Yaml] {
+                                        ui.selectable_value(&mut self.from, Some(f), f.name());
+                                    }
+                                });
+                            ui.label("→");
+                            for f in [Fmt::Json, Fmt::Yaml] {
+                                ui.selectable_value(&mut self.to, f, f.name());
+                            }
+                        });
                     }
-                });
-            ui.label("→");
-            for f in Fmt::ALL {
-                ui.selectable_value(&mut self.to, f, f.name());
-            }
-            if ui.button("转换").clicked() {
-                self.convert();
-            }
-            if ui.button("压缩 JSON").clicked() {
-                match self.parse().and_then(|v| {
-                    serde_json::to_string(&v).map_err(|e| format!("压缩失败：{e}"))
-                }) {
-                    Ok(s) => {
-                        self.output = s;
-                        self.ok = true;
-                        self.msg = "已压缩成一行".to_owned();
-                    }
-                    Err(e) => {
-                        self.msg = e;
-                        self.ok = false;
-                    }
-                }
-            }
-            if ui.button("清空").clicked() {
-                self.input.clear();
-                self.output.clear();
-            }
+                    ui.add_space(6.0);
+                    let mut input = std::mem::take(&mut self.input);
+                    egui::Frame::none()
+                        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(col_w - 14.0);
+                            ui.add_sized(
+                                egui::vec2(col_w - 16.0, box_h),
+                                egui::TextEdit::multiline(&mut input)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    self.input = input;
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&self.msg)
+                            .size(12.0)
+                            .color(if self.ok {
+                                pal.muted
+                            } else {
+                                egui::Color32::from_rgb(0xC5, 0x22, 0x1F)
+                            }),
+                    );
+                },
+            );
+
+            // 右：结果
+            ui.allocate_ui_with_layout(
+                egui::vec2(col_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col_w);
+                    ui.horizontal(|ui| {
+                        let title = if idx == 0 { "格式化结果" } else { "转换结果" };
+                        ui.label(RichText::new(title).size(12.0).strong().color(pal.ink));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if crate::ui::theme::flat_button(ui, &pal, "复制").clicked() {
+                                ui.ctx().copy_text(self.output.clone());
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut view = self.output.clone();
+                    egui::Frame::none()
+                        .fill(if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(0x1A, 0x1E, 0x25)
+                        } else {
+                            egui::Color32::WHITE
+                        })
+                        .stroke(egui::Stroke::new(1.0, pal.flat_border))
+                        .rounding(egui::Rounding::same(4.0))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(col_w - 14.0);
+                            ui.set_min_height(box_h);
+                            if self.output.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("结果会显示在这里")
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("df-out")
+                                    .auto_shrink([false, false])
+                                    .max_height(box_h)
+                                    .show(ui, |ui| {
+                                        ui.add_sized(
+                                            egui::vec2(col_w - 18.0, box_h),
+                                            egui::TextEdit::multiline(&mut view)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .interactive(false),
+                                        );
+                                    });
+                            }
+                        });
+                },
+            );
         });
 
-        ui.add_space(4.0);
-        widgets::status(ui, self.ok, &self.msg);
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            ui.label("输入");
-            widgets::hint(ui, "粘 JSON / YAML / XML，来源选自动识别也能判断");
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("df-in")
-            .max_height(240.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.input)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(10)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-            });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("输出");
-            widgets::copy(ui, &self.output);
-            if !self.output.is_empty() {
-                widgets::hint(ui, &format!("{} 行", self.output.lines().count()));
-            }
-        });
-        let mut view = self.output.clone();
-        egui::ScrollArea::vertical()
-            .id_salt("df-out")
-            .max_height(300.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut view)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(12)
-                        .desired_width(f32::INFINITY)
-                        .interactive(false),
-                );
-            });
+        crate::ui::theme::bottom_tabs(ui, &pal, &["XML", "JSON ↔ YAML"], &mut idx);
+        self.tab = idx;
     }
 }

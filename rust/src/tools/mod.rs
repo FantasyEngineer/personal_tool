@@ -143,6 +143,17 @@ impl Hub {
             "config" => self.cfg.ui(ui),
             "colorpick" => self.picker.ui(ui, ctx),
             "fakelock" => self.flock.ui(ui, ctx),
+            "longshot" => {
+                let pal = crate::ui::theme::Pal::of(ui.visuals().dark_mode);
+                crate::ui::widgets::hint(
+                    ui,
+                    "点下面按钮开始：框出要长截的区域，松手后自动滚动并拼接成一张长图。",
+                );
+                ui.add_space(10.0);
+                if crate::ui::theme::primary_button(ui, &pal, "开始长截图", 120.0).clicked() {
+                    self.shot.start_long_shot(ctx);
+                }
+            }
             _ => {
                 ui.label("这个工具还没迁移过来");
             }

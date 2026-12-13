@@ -21,6 +21,10 @@ pub enum TrayEvent {
     PasteImage,
     /// 隐藏 / 显示全部贴图
     TogglePins,
+    /// 开关文字雨
+    Rain,
+    /// 开关模拟锁屏
+    Lock,
     Quit,
 }
 
@@ -57,7 +61,7 @@ pub fn push(ev: TrayEvent) {
         | TrayEvent::ShotCopy
         | TrayEvent::LongShot
         | TrayEvent::Quit => crate::platform::show_own_window(),
-        TrayEvent::PasteImage | TrayEvent::TogglePins => {}
+        TrayEvent::PasteImage | TrayEvent::TogglePins | TrayEvent::Rain | TrayEvent::Lock => {}
     }
     // 再主动叫醒一帧去消费事件
     if let Some(ctx) = wake().lock().ok().and_then(|g| g.clone()) {
@@ -194,35 +198,92 @@ pub fn hotkey_down() -> bool {
     crate::platform::key_down(0x11) && crate::platform::key_down(0x12) && crate::platform::key_down(0x53)
 }
 
+/// 把 "Ctrl+Alt+S" 这样的绑定解析成 (Ctrl, Alt, Shift, Win, VK)
+fn parse_binding(text: &str) -> Option<(bool, bool, bool, bool, i32)> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    let mut vk: Option<i32> = None;
+    for part in text.split('+').map(|s| s.trim()) {
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            "meta" | "win" | "super" => win = true,
+            other => {
+                let up = other.to_uppercase();
+                let code = if up.len() == 1 {
+                    let c = up.chars().next().unwrap();
+                    if c.is_ascii_alphabetic() {
+                        Some(c as i32)
+                    } else if c.is_ascii_digit() {
+                        Some(c as i32)
+                    } else {
+                        None
+                    }
+                } else if let Some(n) = up.strip_prefix('F').and_then(|n| n.parse::<i32>().ok()) {
+                    if (1..=12).contains(&n) {
+                        Some(0x70 + n - 1)
+                    } else {
+                        None
+                    }
+                } else {
+                    match up.as_str() {
+                        "SPACE" => Some(0x20),
+                        "TAB" => Some(0x09),
+                        "ENTER" | "RETURN" => Some(0x0D),
+                        "ESC" | "ESCAPE" => Some(0x1B),
+                        "PRINTSCREEN" | "PRTSC" => Some(0x2C),
+                        _ => None,
+                    }
+                };
+                vk = code;
+            }
+        }
+    }
+    vk.map(|v| (ctrl, alt, shift, win, v))
+}
+
 /// 扫一遍全局热键，返回这一帧新按下的那个组合（边沿触发，按住不连发）。
 ///
-/// 组合与原版 default_shortcuts() 对齐：
-/// Ctrl+Alt+S 截图 / Ctrl+Alt+Shift+S 框完直接复制 / Ctrl+Alt+L 长截图 /
-/// Ctrl+Alt+V 贴剪贴板图 / Ctrl+Alt+H 隐藏或显示全部贴图。
+/// 绑定由「设置 → 快捷键」维护，存 settings.json，读不到就用原版默认值。
 pub fn hotkey_scan() -> Option<TrayEvent> {
     let ctrl = crate::platform::key_down(0x11);
     let alt = crate::platform::key_down(0x12);
     let shift = crate::platform::key_down(0x10);
-    let hit = |vk: i32| ctrl && alt && crate::platform::key_down(vk);
+    let win = crate::platform::key_down(0x5B) || crate::platform::key_down(0x5C);
 
-    let cur = if !(ctrl && alt) {
-        None
-    } else if hit(0x53) {
-        // S 带 Shift 是「框完直接复制」，两个组合必须分开判
-        Some(if shift {
-            TrayEvent::ShotCopy
-        } else {
-            TrayEvent::Shot
-        })
-    } else if hit(0x4C) {
-        Some(TrayEvent::LongShot)
-    } else if hit(0x56) {
-        Some(TrayEvent::PasteImage)
-    } else if hit(0x48) {
-        Some(TrayEvent::TogglePins)
-    } else {
-        None
+    let hit = |binding: &str| -> bool {
+        let Some((c, a, s, w, vk)) = parse_binding(binding) else {
+            return false;
+        };
+        c == ctrl
+            && a == alt
+            && s == shift
+            && w == win
+            && crate::platform::key_down(vk)
     };
+
+    let mut cur = None;
+    for (action, event) in [
+        ("rain", TrayEvent::Rain),
+        ("lock", TrayEvent::Lock),
+        ("capture_copy", TrayEvent::ShotCopy),
+        ("capture", TrayEvent::Shot),
+        ("long_capture", TrayEvent::LongShot),
+        ("paste_image", TrayEvent::PasteImage),
+        ("toggle_pins", TrayEvent::TogglePins),
+    ] {
+        let binding = crate::config::hotkey_of(action);
+        if !binding.is_empty() && hit(&binding) {
+            cur = Some(event);
+            break;
+        }
+    }
 
     // 记住上一次的组合：只有从「没按」或「另一个组合」切过来才算一次新的按下
     let mut last = last_hot().lock().unwrap();
@@ -234,7 +295,6 @@ pub fn hotkey_scan() -> Option<TrayEvent> {
         None
     }
 }
-
 fn last_hot() -> &'static Mutex<Option<TrayEvent>> {
     static L: OnceLock<Mutex<Option<TrayEvent>>> = OnceLock::new();
     L.get_or_init(|| Mutex::new(None))

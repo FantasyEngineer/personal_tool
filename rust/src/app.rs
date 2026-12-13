@@ -95,6 +95,18 @@ pub struct App {
     // 设置
     show_settings: bool,
     autostart: bool,
+    set_tab: usize,
+    sort_open: bool,
+    cat_order: Vec<String>,
+    hotkey_edit: Vec<String>,
+    hotkey_recording: Option<usize>,
+    hotkey_msg: String,
+    ocr_mode: usize,
+    ocr_base: String,
+    ocr_key: String,
+    ocr_model: String,
+    ocr_msg: String,
+    s3_msg: String,
 
     // 二级页面的底部标签
     page_tabs: std::collections::HashMap<&'static str, PageTabs>,
@@ -112,6 +124,7 @@ impl App {
         recent.truncate(24);
         let searches = settings.searches.clone();
         config::load_hidden(&settings.hidden);
+        config::load_hotkeys(&settings.hotkeys);
 
         // 便于调试/截图：TOOLBOX_OPEN=screenshot 直接开某个工具
         let start = std::env::var("TOOLBOX_OPEN")
@@ -151,6 +164,31 @@ impl App {
             upd_msg: String::new(),
             show_settings: false,
             autostart: autostart_on(),
+            set_tab: 0,
+            sort_open: false,
+            cat_order: settings.cat_order.clone(),
+            hotkey_edit: config::HOTKEY_ACTIONS
+                .iter()
+                .map(|(a, _, _)| {
+                    settings
+                        .hotkeys
+                        .get(*a)
+                        .cloned()
+                        .unwrap_or_else(|| config::default_hotkey(a).to_owned())
+                })
+                .collect(),
+            hotkey_recording: None,
+            hotkey_msg: String::new(),
+            ocr_mode: match settings.ocr_mode.as_deref() {
+                Some("rapidocr") => 1,
+                Some("llm") => 2,
+                _ => 0,
+            },
+            ocr_base: settings.ocr_base_url.clone().unwrap_or_default(),
+            ocr_key: settings.ocr_api_key.clone().unwrap_or_default(),
+            ocr_model: settings.ocr_model.clone().unwrap_or_default(),
+            ocr_msg: String::new(),
+            s3_msg: String::new(),
             page_tabs: std::collections::HashMap::new(),
             renaming: None,
         };
@@ -161,6 +199,17 @@ impl App {
         // 调试用：TOOLBOX_SHOT=1 启动即拉起截图遮罩
         if std::env::var("TOOLBOX_SHOT").is_ok() {
             app.hub.start_shot(&cc.egui_ctx);
+        }
+
+        // 调试用：TOOLBOX_SETTINGS=通用/快捷键/文字识别/对象存储 启动即打开设置页
+        if let Ok(tab) = std::env::var("TOOLBOX_SETTINGS") {
+            app.show_settings = true;
+            app.set_tab = match tab.trim() {
+                "快捷键" => 1,
+                "文字识别" => 2,
+                "对象存储" => 3,
+                _ => 0,
+            };
         }
 
         // 调试用：TOOLBOX_AUTO=fakelock / colorpick 启动即铺满全屏（截图核对用）
@@ -252,12 +301,13 @@ impl App {
     }
 
     fn persist(&self) {
-        config::save(&Settings {
-            recent: self.recent.clone(),
-            searches: self.searches.clone(),
-            dark: Some(self.dark),
-            hidden: config::hidden_list(),
-        });
+        let mut s = config::load();
+        s.recent = self.recent.clone();
+        s.searches = self.searches.clone();
+        s.dark = Some(self.dark);
+        s.hidden = config::hidden_list();
+        s.cat_order = self.cat_order.clone();
+        config::save(&s);
     }
 
     fn open(&mut self, id: &'static str) {
@@ -454,7 +504,23 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for cat in Cat::ALL {
+                let cats: Vec<Cat> = {
+                    let mut v: Vec<Cat> = Vec::new();
+                    for n in &self.cat_order {
+                        if let Some(c) = Cat::ALL.iter().find(|c| c.name() == n.as_str()) {
+                            if !v.contains(c) {
+                                v.push(*c);
+                            }
+                        }
+                    }
+                    for c in Cat::ALL {
+                        if !v.contains(&c) {
+                            v.push(c);
+                        }
+                    }
+                    v
+                };
+                for cat in cats {
                     let list: Vec<&Meta> = catalog::listed()
                         .filter(|m| m.cat == cat && !crate::config::is_hidden(m.id) && catalog::matches(m, &self.search))
                         .collect();
@@ -868,108 +934,572 @@ impl App {
         if !self.show_settings {
             return;
         }
+        let pal = Pal::of(self.dark);
         let mut open = true;
         let frame = egui::Frame::window(&ctx.style())
-            .fill(Pal::of(self.dark).card)
+            .fill(pal.card)
             .rounding(10.0)
-            .inner_margin(egui::Margin::same(16.0));
+            .inner_margin(egui::Margin::symmetric(20.0, 16.0));
         egui::Window::new("设置")
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .frame(frame)
-            .default_width(460.0)
+            .default_size([660.0, 590.0])
+            .min_width(600.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                widgets::section(ui, "外观");
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(!self.dark, "浅色").clicked() && self.dark {
-                        self.dark = false;
-                        self.persist();
-                        self.restyle(ctx);
-                    }
-                    if ui.selectable_label(self.dark, "深色").clicked() && !self.dark {
-                        self.dark = true;
-                        self.persist();
-                        self.restyle(ctx);
-                    }
-                });
-
-                ui.add_space(8.0);
-                widgets::section(ui, "启动与窗口");
-                let mut auto = self.autostart;
-                if ui.checkbox(&mut auto, "开机自启（当前用户）").changed() {
-                    set_autostart(auto);
-                    self.autostart = autostart_on();
-                }
-                widgets::hint(ui, "关闭主窗口时收进托盘，托盘菜单里可以退出");
-
-                ui.add_space(8.0);
-                widgets::section(ui, "文件位置");
-                ui.horizontal(|ui| {
-                    if ui.button("打开配置目录").clicked() {
-                        if let Some(dir) = config::dir() {
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    ui.label(
+                        egui::RichText::new("设置")
+                            .size(20.0)
+                            .strong()
+                            .color(pal.title),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("×").size(18.0))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            open = false;
                         }
-                    }
-                    if ui.button("打开程序所在目录").clicked() {
-                        if let Ok(exe) = std::env::current_exe() {
-                            if let Some(d) = exe.parent() {
-                                let _ = std::process::Command::new("explorer").arg(d).spawn();
-                            }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, name) in ["通用", "快捷键", "文字识别", "对象存储"].iter().enumerate() {
+                        if theme::tab(ui, &pal, name, self.set_tab == i).clicked() {
+                            self.set_tab = i;
                         }
                     }
                 });
-
-                ui.add_space(8.0);
-                widgets::section(ui, "快捷键");
-                for (k, v) in [
-                    ("Ctrl+Alt+S", "截图（框选后 Enter 复制、Ctrl+S 保存、Ctrl+T 贴图）"),
-                    ("Ctrl+Alt+Shift+S", "框完直接复制到剪贴板"),
-                    ("Ctrl+Alt+L", "长截图（框选后自动滚动拼接）"),
-                    ("Ctrl+Alt+V", "把剪贴板里的图片贴到桌面"),
-                    ("Ctrl+Alt+H", "隐藏 / 显示全部贴图"),
-                ] {
-                    widgets::kv(ui, k, v);
-                }
-
-                ui.add_space(8.0);
-                widgets::section(ui, "关于");
-                widgets::kv(ui, "版本", updater::local_version());
-                widgets::kv(ui, "运行环境", "Rust + egui · 单文件 · 无 Python 依赖");
-                ui.horizontal(|ui| {
-                    if ui.button("源码仓库").clicked() {
-                        let _ = std::process::Command::new("cmd")
-                            .args([
-                                "/C",
-                                "start",
-                                "",
-                                "https://gitee.com/jimmy_hou/personal_tool",
-                            ])
-                            .spawn();
-                    }
-                    if ui.add_enabled(!self.upd_busy, egui::Button::new("检查更新")).clicked() {
-                        self.check_update(ctx);
-                    }
-                });
-                if !self.upd_msg.is_empty() {
-                    widgets::hint(ui, &self.upd_msg);
-                }
-
-                ui.add_space(10.0);
+                ui.add_space(2.0);
                 ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("退出程序").clicked() {
-                        let _ = self.tray.take();
-                        crate::platform::exit_now(0);
-                    }
-                    widgets::hint(ui, "关窗口只是收进托盘，真要退出点这里");
-                });
+                ui.add_space(10.0);
+
+                match self.set_tab {
+                    0 => self.set_general(ui, ctx),
+                    1 => self.set_hotkeys(ui),
+                    2 => self.set_ocr(ui),
+                    _ => self.set_s3(ui),
+                }
             });
         if !open {
             self.show_settings = false;
         }
+        if self.sort_open {
+            self.sort_window(ctx);
+        }
+    }
+
+    fn group_title(ui: &mut egui::Ui, text: &str) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(13.0)
+                .strong()
+                .color(egui::Color32::from_rgb(0x20, 0x21, 0x24)),
+        );
+    }
+
+    /// 一行：左边一段灰字说明，右边靠右一个小按钮
+    fn row_hint_button(ui: &mut egui::Ui, pal: &Pal, hint: &str, btn: &str) -> bool {
+        let mut hit = false;
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(w, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(hint)
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(0x5F, 0x63, 0x68)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::flat_button(ui, pal, btn).clicked() {
+                        hit = true;
+                    }
+                });
+            },
+        );
+        hit
+    }
+
+    /// 一行：左边等宽路径，右边「打开」
+    fn row_path_button(ui: &mut egui::Ui, pal: &Pal, path: &str, btn: &str) -> bool {
+        let mut hit = false;
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(w, 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(path)
+                        .size(12.0)
+                        .monospace()
+                        .color(egui::Color32::from_rgb(0x3C, 0x40, 0x43)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::flat_button(ui, pal, btn).clicked() {
+                        hit = true;
+                    }
+                });
+            },
+        );
+        hit
+    }
+
+    // ---------------- 通用 ----------------
+
+    fn set_general(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let pal = Pal::of(self.dark);
+        const REPO: &str = "https://github.com/FantasyEngineer/personal_tool";
+
+        Self::group_title(ui, "开机自启");
+        ui.add_space(4.0);
+        let mut auto = self.autostart;
+        if ui.checkbox(&mut auto, "开机自动启动工具箱").changed() {
+            set_autostart(auto);
+            self.autostart = autostart_on();
+        }
+        widgets::hint(
+            ui,
+            if self.autostart {
+                "已开启，下次登录生效"
+            } else {
+                "未开启"
+            },
+        );
+
+        ui.add_space(14.0);
+        Self::group_title(ui, "首页排序");
+        ui.add_space(4.0);
+        if Self::row_hint_button(ui, &pal, "调整大类与工具在首页的展示顺序", "打开") {
+            self.sort_open = true;
+        }
+
+        ui.add_space(14.0);
+        Self::group_title(ui, "缓存目录");
+        ui.add_space(4.0);
+        let cache = config::dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "—".to_owned());
+        if Self::row_path_button(ui, &pal, &cache, "打开") {
+            if let Some(d) = config::dir() {
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::process::Command::new("explorer").arg(d).spawn();
+            }
+        }
+
+        ui.add_space(14.0);
+        Self::group_title(ui, "源码仓库");
+        ui.add_space(4.0);
+        if Self::row_path_button(ui, &pal, REPO, "打开") {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", REPO])
+                .spawn();
+        }
+    }
+
+    // ---------------- 首页排序 ----------------
+
+    fn sort_window(&mut self, ctx: &egui::Context) {
+        let pal = Pal::of(self.dark);
+        let mut open = true;
+        let mut order = self.cat_order.clone();
+        let mut moved: Option<(usize, isize)> = None;
+        let frame = egui::Frame::window(&ctx.style())
+            .fill(pal.card)
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(20.0, 16.0));
+        egui::Window::new("首页排序")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(frame)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("首页排序")
+                            .size(17.0)
+                            .strong()
+                            .color(pal.title),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("×").size(18.0))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            open = false;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                widgets::hint(ui, "用 ↑ ↓ 调整大类在首页的先后顺序");
+                ui.add_space(6.0);
+                let mut list: Vec<String> = order
+                    .iter()
+                    .filter(|n| Cat::ALL.iter().any(|c| c.name() == n.as_str()))
+                    .cloned()
+                    .collect();
+                for cat in Cat::ALL {
+                    if !list.iter().any(|n| n == cat.name()) {
+                        list.push(cat.name().to_owned());
+                    }
+                }
+                for i in 0..list.len() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&list[i]).size(12.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    i + 1 < list.len(),
+                                    egui::Button::new(egui::RichText::new("↓").size(12.0))
+                                        .min_size(egui::vec2(26.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                moved = Some((i, 1));
+                            }
+                            if ui
+                                .add_enabled(
+                                    i > 0,
+                                    egui::Button::new(egui::RichText::new("↑").size(12.0))
+                                        .min_size(egui::vec2(26.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                moved = Some((i, -1));
+                            }
+                        });
+                    });
+                }
+                if let Some((i, d)) = moved {
+                    let j = (i as isize + d) as usize;
+                    list.swap(i, j);
+                    self.cat_order = list.clone();
+                    let mut s = config::load();
+                    s.cat_order = list;
+                    config::save(&s);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::flat_button(ui, &pal, "恢复默认").clicked() {
+                        self.cat_order.clear();
+                        let mut s = config::load();
+                        s.cat_order.clear();
+                        config::save(&s);
+                    }
+                    if theme::primary_button(ui, &pal, "完成", 80.0).clicked() {
+                        self.sort_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.sort_open = false;
+        }
+    }
+
+    // ---------------- 快捷键 ----------------
+
+    fn key_label(key: egui::Key, mods: egui::Modifiers) -> Option<String> {
+        use egui::Key::*;
+        let name = match key {
+            A => "A", B => "B", C => "C", D => "D", E => "E", F => "F", G => "G", H => "H",
+            I => "I", J => "J", K => "K", L => "L", M => "M", N => "N", O => "O", P => "P",
+            Q => "Q", R => "R", S => "S", T => "T", U => "U", V => "V", W => "W", X => "X",
+            Y => "Y", Z => "Z",
+            Num0 => "0", Num1 => "1", Num2 => "2", Num3 => "3", Num4 => "4",
+            Num5 => "5", Num6 => "6", Num7 => "7", Num8 => "8", Num9 => "9",
+            F1 => "F1", F2 => "F2", F3 => "F3", F4 => "F4", F5 => "F5", F6 => "F6",
+            F7 => "F7", F8 => "F8", F9 => "F9", F10 => "F10", F11 => "F11", F12 => "F12",
+            Space => "Space", Enter => "Enter", Tab => "Tab", Escape => "Esc",
+            PrintScreen => "PrintScreen", _ => return None,
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if mods.ctrl {
+            parts.push("Ctrl".to_owned());
+        }
+        if mods.alt {
+            parts.push("Alt".to_owned());
+        }
+        if mods.shift {
+            parts.push("Shift".to_owned());
+        }
+        if !parts.is_empty() || name.starts_with('F') {
+            parts.push(name.to_owned());
+            Some(parts.join("+"))
+        } else {
+            None
+        }
+    }
+
+    fn set_hotkeys(&mut self, ui: &mut egui::Ui) {
+        let pal = Pal::of(self.dark);
+
+        // 正在录入：抓这一帧按下的键
+        if let Some(idx) = self.hotkey_recording {
+            let hit = ui.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if let Some(label) = Self::key_label(*key, *modifiers) {
+                            return Some(label);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(label) = hit {
+                if idx < self.hotkey_edit.len() {
+                    self.hotkey_edit[idx] = label;
+                }
+                self.hotkey_recording = None;
+            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.hotkey_recording = None;
+            }
+        }
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(392.0)
+            .show(ui, |ui| {
+        for (i, (action, name, desc)) in config::HOTKEY_ACTIONS.iter().enumerate() {
+            let frame = egui::Frame::none()
+                .fill(egui::Color32::from_rgb(0xF8, 0xFA, 0xFC))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE8, 0xED, 0xF3)))
+                .rounding(8.0)
+                .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(*name).size(13.0).strong());
+                        ui.label(
+                            egui::RichText::new(*desc)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(0x5F, 0x63, 0x68)),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::flat_button(ui, &pal, "清除").clicked() {
+                            self.hotkey_edit[i].clear();
+                            self.hotkey_msg = format!("已清除 {name} 的绑定，记得保存");
+                        }
+                        let recording = self.hotkey_recording == Some(i);
+                        let label = if recording {
+                            "按下按键…".to_owned()
+                        } else if self.hotkey_edit[i].is_empty() {
+                            "未设置".to_owned()
+                        } else {
+                            self.hotkey_edit[i].clone()
+                        };
+                        let resp = ui.add_sized(
+                            [180.0, 30.0],
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(0x20, 0x21, 0x24)),
+                            )
+                            .fill(egui::Color32::WHITE)
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(0xDA, 0xDF, 0xE6),
+                            )),
+                        );
+                        if resp.clicked() {
+                            self.hotkey_recording = Some(i);
+                        }
+                    });
+                });
+                let _ = action;
+            });
+            ui.add_space(6.0);
+        }
+            });
+
+        ui.add_space(4.0);
+        widgets::hint(
+            ui,
+            "组合键里 Meta 表示 Win 键；F1–F12 可以单独使用。点按键框后按下组合键即可录入，Esc 取消。",
+        );
+        widgets::hint(ui, "取色器内置按键：Win+Shift+C 取色，Esc 退出。");
+        widgets::hint(ui, "截图框选后：Enter 复制、Ctrl+S 保存、Ctrl+T 贴到桌面、Esc 取消。");
+        if !self.hotkey_msg.is_empty() {
+            widgets::hint(ui, &self.hotkey_msg);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if theme::flat_button(ui, &pal, "恢复默认").clicked() {
+                for (i, (a, _, _)) in config::HOTKEY_ACTIONS.iter().enumerate() {
+                    self.hotkey_edit[i] = config::default_hotkey(a).to_owned();
+                }
+                self.hotkey_msg = "已恢复默认值，记得保存".to_owned();
+            }
+            if theme::primary_button(ui, &pal, "保存快捷键", 106.0).clicked() {
+                let mut map = std::collections::BTreeMap::new();
+                for (i, (a, _, _)) in config::HOTKEY_ACTIONS.iter().enumerate() {
+                    map.insert((*a).to_owned(), self.hotkey_edit[i].clone());
+                }
+                let mut s = config::load();
+                s.hotkeys = map.clone();
+                config::save(&s);
+                config::load_hotkeys(&map);
+                self.hotkey_msg = "快捷键已保存".to_owned();
+            }
+        });
+    }
+
+    // ---------------- 文字识别 ----------------
+
+    fn set_ocr(&mut self, ui: &mut egui::Ui) {
+        let pal = Pal::of(self.dark);
+        widgets::hint(
+            ui,
+            "选择截图取字的识别引擎。默认用系统自带 OCR，离线、免安装、速度最快。",
+        );
+        ui.add_space(6.0);
+        ui.radio_value(&mut self.ocr_mode, 0, "本地：系统 OCR（Windows 自带，离线）");
+        ui.radio_value(&mut self.ocr_mode, 1, "RapidOCR 离线引擎（约 100MB）");
+        ui.radio_value(&mut self.ocr_mode, 2, "大模型接口（需填写地址、Key、模型）");
+        widgets::hint(ui, "当前版本内置系统 OCR；RapidOCR 与大模型接口尚未接入，选了也走系统 OCR。");
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("接口地址").size(12.0));
+            theme::field(ui, &pal, &mut self.ocr_base, 360.0, "https://…/v1");
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("API Key").size(12.0));
+            theme::pass_field(ui, &pal, &mut self.ocr_key, 360.0, "sk-…");
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("模型").size(12.0));
+            theme::field(ui, &pal, &mut self.ocr_model, 360.0, "如 qwen-vl-ocr");
+        });
+
+        ui.add_space(8.0);
+        widgets::hint(ui, "当前使用：系统 OCR（Windows.Media.Ocr）");
+        if !self.ocr_msg.is_empty() {
+            widgets::hint(ui, &self.ocr_msg);
+        }
+        ui.add_space(8.0);
+        if theme::primary_button(ui, &pal, "保存识别设置", 112.0).clicked() {
+            let mut s = config::load();
+            s.ocr_mode = Some(
+                match self.ocr_mode {
+                    1 => "rapidocr",
+                    2 => "llm",
+                    _ => "system",
+                }
+                .to_owned(),
+            );
+            s.ocr_base_url = Some(self.ocr_base.clone());
+            s.ocr_api_key = Some(self.ocr_key.clone());
+            s.ocr_model = Some(self.ocr_model.clone());
+            config::save(&s);
+            self.ocr_msg = "识别设置已保存".to_owned();
+        }
+    }
+
+    // ---------------- 对象存储 ----------------
+
+    fn set_s3(&mut self, ui: &mut egui::Ui) {
+        let pal = Pal::of(self.dark);
+        widgets::hint(
+            ui,
+            "S3 / MinIO 对象存储接入。配置保存在缓存目录的 s3.json，密钥为明文，注意不要外传。",
+        );
+        ui.add_space(8.0);
+
+        let mut row = |ui: &mut egui::Ui, label: &str, val: &mut String, w: f32, ph: &str| {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [80.0, 24.0],
+                    egui::Label::new(egui::RichText::new(label).size(12.0)),
+                );
+                theme::field(ui, &pal, val, w, ph);
+            });
+        };
+        row(ui, "Endpoint", &mut self.hub.s3.conf.endpoint, 400.0, "http://192.168.1.12:9000");
+        row(ui, "Region", &mut self.hub.s3.conf.region, 400.0, "us-east-1");
+        row(ui, "Access Key", &mut self.hub.s3.conf.access, 400.0, "AKIA…");
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [80.0, 24.0],
+                egui::Label::new(egui::RichText::new("Secret Key").size(12.0)),
+            );
+            theme::pass_field(ui, &pal, &mut self.hub.s3.conf.secret, 400.0, "");
+        });
+        row(ui, "Bucket", &mut self.hub.s3.conf.bucket, 400.0, "my-bucket");
+
+        ui.add_space(6.0);
+        let mut path_style = true;
+        let mut verify = true;
+        ui.checkbox(&mut path_style, "使用 path-style 地址（MinIO 建议勾选）");
+        ui.checkbox(&mut verify, "校验 HTTPS 证书");
+
+        if !self.s3_msg.is_empty() {
+            widgets::hint(ui, &self.s3_msg);
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if theme::flat_button(ui, &pal, "测试连接").clicked() {
+                self.s3_msg = test_s3(&self.hub.s3.conf.endpoint);
+            }
+            if theme::primary_button(ui, &pal, "浏览对象", 88.0).clicked() {
+                self.hub.s3.save();
+                self.show_settings = false;
+                self.open("s3");
+            }
+            if theme::primary_button(ui, &pal, "保存", 88.0).clicked() {
+                self.hub.s3.save();
+                self.s3_msg = "已保存到 s3.json".to_owned();
+            }
+        });
+    }
+}
+
+/// 只是探一下 endpoint 的端口通不通
+fn test_s3(endpoint: &str) -> String {
+    let ep = endpoint.trim();
+    if ep.is_empty() {
+        return "先填 endpoint".to_owned();
+    }
+    let host = ep
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let host = host.split('/').next().unwrap_or(host);
+    let addr = if host.contains(':') {
+        host.to_owned()
+    } else if ep.starts_with("https") {
+        format!("{host}:443")
+    } else {
+        format!("{host}:80")
+    };
+    match std::net::TcpStream::connect_timeout(
+        &match addr.parse() {
+            Ok(a) => a,
+            Err(e) => return format!("地址解析失败：{e}"),
+        },
+        std::time::Duration::from_secs(3),
+    ) {
+        Ok(_) => format!("{addr} 连接成功"),
+        Err(e) => format!("{addr} 连接失败：{e}"),
     }
 }
 
@@ -1070,6 +1600,22 @@ impl App {
                 }
                 crate::tray::TrayEvent::TogglePins => {
                     self.hub.toggle_pins(ctx);
+                }
+                crate::tray::TrayEvent::Rain => {
+                    if self.hub.rain_active() {
+                        self.hub.stop_rain();
+                        crate::platform::show_own_window();
+                    } else {
+                        self.hub.start_rain(ctx);
+                    }
+                }
+                crate::tray::TrayEvent::Lock => {
+                    if self.hub.lock_active() {
+                        self.hub.stop_lock();
+                        crate::platform::show_own_window();
+                    } else {
+                        self.hub.start_fake_lock(ctx);
+                    }
                 }
                 crate::tray::TrayEvent::Quit => {
                     // 先 drop 托盘图标再退出，否则任务栏会留下一个点不动的幽灵图标

@@ -245,6 +245,36 @@ pub fn field(ui: &mut Ui, pal: &Pal, text: &mut String, w: f32, hint: &str) -> R
     out.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
 }
 
+/// 密码输入框（把内容打成圆点），外观与 field 一致
+pub fn pass_field(ui: &mut Ui, pal: &Pal, text: &mut String, w: f32, hint: &str) -> Response {
+    let mut out: Option<Response> = None;
+    egui::Frame::none()
+        .fill(if ui.visuals().dark_mode {
+            Color32::from_rgb(0x1A, 0x1E, 0x25)
+        } else {
+            Color32::WHITE
+        })
+        .stroke(Stroke::new(1.0, pal.flat_border))
+        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin {
+            left: 7.0,
+            right: 7.0,
+            top: 4.0,
+            bottom: 4.0,
+        })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            out = Some(ui.add_sized(
+                Vec2::new((w - 16.0).max(40.0), 18.0),
+                egui::TextEdit::singleline(text)
+                    .frame(false)
+                    .password(true)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(hint),
+            ));
+        });
+    out.unwrap_or_else(|| ui.allocate_response(Vec2::ZERO, Sense::hover()))
+}
 pub fn bar_button(ui: &mut Ui, pal: &Pal, label: &str) -> Response {
     let galley = ui
         .painter()

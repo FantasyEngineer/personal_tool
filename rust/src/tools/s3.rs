@@ -41,7 +41,7 @@ fn conf_path() -> Option<PathBuf> {
 }
 
 pub struct S3Tool {
-    conf: S3Conf,
+    pub conf: S3Conf,
     buckets: Vec<String>,
     dirs: Vec<String>,
     files: Vec<(String, u64)>,
@@ -84,7 +84,7 @@ impl S3Tool {
         }
     }
 
-    fn save(&mut self) {
+    pub fn save(&mut self) {
         let Some(p) = conf_path() else { return };
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);

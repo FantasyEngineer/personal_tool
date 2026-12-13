@@ -62,7 +62,7 @@ pub struct Hub {
     matrix: matrix::MatrixTool,
     image: imageproc::ImageTool,
     reminder: reminder::ReminderTool,
-    s3: s3::S3Tool,
+    pub s3: s3::S3Tool,
     update: updater::UpdateTool,
     cfg: config::ConfigTool,
     picker: picker::PickerTool,
@@ -185,6 +185,26 @@ impl Hub {
     /// 文字雨：全屏代码雨覆盖层
     pub fn start_rain(&mut self, ctx: &egui::Context) {
         self.matrix.start(ctx);
+    }
+
+    /// 文字雨是否正在铺满
+    pub fn rain_active(&self) -> bool {
+        self.matrix.active()
+    }
+
+    /// 热键再按一次：关掉文字雨
+    pub fn stop_rain(&mut self) {
+        self.matrix.stop();
+    }
+
+    /// 模拟锁屏是否正在铺满
+    pub fn lock_active(&self) -> bool {
+        self.flock.active()
+    }
+
+    /// 热键再按一次：关掉模拟锁屏
+    pub fn stop_lock(&mut self) {
+        self.flock.stop();
     }
 
     /// 全局热键 / 托盘菜单直达：直接拉起截图遮罩

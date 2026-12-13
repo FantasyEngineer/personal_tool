@@ -28,6 +28,16 @@ impl FakeLock {
         self.active
     }
 
+    /// 从外面（热键）关掉模拟锁屏
+    pub fn stop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.clicks = 0;
+        self.msg = Some("已退出模拟锁屏".to_owned());
+    }
+
     pub fn start(&mut self, ctx: &Context) {
         if self.active {
             return;

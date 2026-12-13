@@ -35,6 +35,17 @@ impl MatrixTool {
         self.active
     }
 
+    /// 从外面（热键）关掉文字雨
+    pub fn stop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.drops.clear();
+        platform::keep_awake(false);
+        self.msg = Some("文字雨已关闭".to_owned());
+    }
+
     pub fn start(&mut self, ctx: &Context) {
         if self.active {
             return;

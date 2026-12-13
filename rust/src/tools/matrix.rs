@@ -1,158 +1,208 @@
-use crate::ui::widgets;
-use egui::{Align2, Color32, FontId, Ui};
-use std::time::Instant;
+//! 文字雨（黑客帝国代码雨）：照原版做成独立的无边框置顶全屏窗口，
+//! 黑底 + 0/1 字符往下掉，ESC 或双击任意处退出；开启期间按住系统不休眠。
 
-struct Col {
-    y: f32,
-    speed: f32,
-    len: usize,
-}
+use crate::platform;
+use egui::{Color32, Context};
+
+const CELL_W: f32 = 18.0;
+const CELL_H: f32 = 22.0;
+const TAIL: i32 = 12;
 
 pub struct MatrixTool {
-    cols: Vec<Col>,
-    glyphs: Vec<char>,
-    size: f32,
-    speed: f32,
-    running: bool,
-    last: Option<Instant>,
+    active: bool,
+    drops: Vec<i32>,
+    cols: i32,
+    rows: i32,
+    last_step: Option<std::time::Instant>,
+    msg: Option<String>,
 }
-
-const POOL: &[char] = &[
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'X', 'Y', 'Z',
-    'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
-    'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
-    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ',
-];
 
 impl Default for MatrixTool {
     fn default() -> Self {
         Self {
-            cols: Vec::new(),
-            glyphs: Vec::new(),
-            size: 15.0,
-            speed: 14.0,
-            running: true,
-            last: None,
+            active: false,
+            drops: Vec::new(),
+            cols: 0,
+            rows: 0,
+            last_step: None,
+            msg: None,
         }
     }
 }
 
 impl MatrixTool {
-    fn seed(&mut self, count: usize) {
-        self.cols.clear();
-        self.glyphs.clear();
-        for i in 0..count {
-            let seed = i as u64;
-            self.cols.push(Col {
-                y: -((seed * 7 % 40) as f32),
-                speed: 0.6 + (seed % 11) as f32 * 0.09,
-                len: 8 + (seed as usize * 13) % 14,
-            });
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn start(&mut self, ctx: &Context) {
+        if self.active {
+            return;
         }
-        // 每根柱子固定一列字符，滚动时才不会满屏乱跳
-        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
-        for _ in 0..2560 {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            self.glyphs.push(POOL[(rng % POOL.len() as u64) as usize]);
+        self.active = true;
+        self.drops.clear();
+        self.cols = 0;
+        self.rows = 0;
+        self.last_step = Some(std::time::Instant::now());
+        self.msg = Some("文字雨已开启（ESC / 双击退出）".to_owned());
+        platform::keep_awake(true);
+        ctx.request_repaint();
+    }
+
+    fn ensure_grid(&mut self, w: f32, h: f32) {
+        let cols = ((w / CELL_W).floor() as i32 + 1).max(1);
+        let rows = ((h / CELL_H).floor() as i32 + 1).max(1);
+        if cols != self.cols || rows != self.rows || self.drops.len() as i32 != cols {
+            self.cols = cols;
+            self.rows = rows;
+            self.drops = (0..cols).map(|_| rand_small(rows)).collect();
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
+    fn step(&mut self) {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        for i in 0..self.drops.len() {
+            self.drops[i] += 1;
+            if self.drops[i] * CELL_H as i32 > self.rows * CELL_H as i32
+                && rng.gen_bool(0.025)
+            {
+                self.drops[i] = rng.gen_range(0..3);
+            }
+        }
+    }
 
-        ui.horizontal(|ui| {
-            if ui.button("重新生成").clicked() {
-                let n = self.cols.len().max(40);
-                self.seed(n);
-            }
-            let label = if self.running { "暂停" } else { "继续" };
-            if ui.button(label).clicked() {
-                self.running = !self.running;
-            }
-            ui.label("字号");
-            ui.add(egui::Slider::new(&mut self.size, 9.0..=30.0).fixed_decimals(0));
-            ui.label("速度");
-            ui.add(egui::Slider::new(&mut self.speed, 3.0..=40.0).fixed_decimals(0));
-            if ui.button("全屏").clicked() {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-            }
-            if ui.button("退出全屏").clicked() {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            }
-        });
-        ui.add_space(6.0);
-
-        let (rect, _resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), ui.available_height().max(160.0)),
-            egui::Sense::hover(),
+    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(
+                "点「开启文字雨」后整块屏幕变成代码雨，按 ESC 或双击任意位置退出；开启期间不让电脑休眠。",
+            )
+            .size(13.0),
         );
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(4, 8, 6));
-
-        let cw = self.size * 0.78;
-        let cols = ((rect.width() / cw) as usize).max(1).min(110);
-        if self.cols.len() != cols {
-            self.seed(cols);
+        ui.add_space(12.0);
+        if crate::ui::theme::primary_button(
+            ui,
+            &crate::ui::theme::Pal::of(false),
+            "开启文字雨",
+            130.0,
+        )
+        .clicked()
+        {
+            self.start(ctx);
         }
-
-        // 推进
-        let now = Instant::now();
-        let dt = self
-            .last
-            .map(|t| now.duration_since(t).as_secs_f32())
-            .unwrap_or(0.016)
-            .min(0.1);
-        self.last = Some(now);
-        if self.running {
-            let rows = (rect.height() / self.size).max(1.0);
-            for c in self.cols.iter_mut() {
-                c.y += c.speed * self.speed * dt;
-                if c.y - c.len as f32 > rows {
-                    c.y = -((c.speed * 13.0) as f32);
-                }
-            }
-            ui.ctx().request_repaint();
-        }
-
-        for (i, c) in self.cols.iter().enumerate() {
-            let x = rect.left() + i as f32 * cw + cw * 0.5;
-            for k in 0..c.len {
-                let row = c.y - k as f32;
-                if row < 0.0 {
-                    continue;
-                }
-                let y = rect.top() + row * self.size + self.size * 0.5;
-                if y > rect.bottom() {
-                    break;
-                }
-                let idx = (i * 37 + (row.round() as usize) * 7 + k) % self.glyphs.len();
-                let ch = self.glyphs[idx];
-                let (color, scale) = if k == 0 {
-                    (Color32::from_rgb(215, 255, 225), 1.0)
-                } else {
-                    let fade = 1.0 - k as f32 / c.len as f32;
-                    (
-                        Color32::from_rgba_unmultiplied(
-                            40,
-                            (200.0 * fade + 40.0) as u8,
-                            90,
-                            (255.0 * fade) as u8,
-                        ),
-                        0.95,
-                    )
-                };
-                painter.text(
-                    egui::pos2(x, y),
-                    Align2::CENTER_CENTER,
-                    ch,
-                    FontId::monospace(self.size * scale),
-                    color,
-                );
-            }
+        if let Some(m) = &self.msg {
+            ui.add_space(8.0);
+            crate::ui::widgets::status(ui, true, m);
         }
     }
+
+    pub fn tick(&mut self, ctx: &Context) {
+        if !self.active {
+            return;
+        }
+        let (vx, vy, vw, vh) = platform::virtual_rect();
+        let ppp = ctx.pixels_per_point().max(0.5);
+        // 无边框窗口客户区比请求位置低 44pt，抵掉再留余量
+        let size = egui::vec2(vw as f32 / ppp, vh as f32 / ppp + 104.0);
+        let pos = egui::pos2(vx as f32 / ppp, vy as f32 / ppp - 44.0);
+        self.ensure_grid(vw as f32 / ppp, vh as f32 / ppp);
+
+        let mut close_now = false;
+        let (cols, rows) = (self.cols, self.rows);
+        let drops = self.drops.clone();
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("matrix-rain"),
+            egui::ViewportBuilder::default()
+                .with_title("文字雨")
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_position(pos)
+                .with_inner_size(size)
+                .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                .with_taskbar(false),
+            |vctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(Color32::BLACK))
+                    .show(vctx, |ui| {
+                        let rect = ui.max_rect();
+                        let painter = ui.painter();
+
+                        painter.rect_filled(rect, 0.0, Color32::BLACK);
+                        if cols <= 0 {
+                            return;
+                        }
+                        // 尾巴上的字符按由新到旧递减亮度，做出拖尾
+                        let font = egui::FontId::monospace(15.0);
+                        let mut tail: Vec<std::sync::Arc<egui::Galley>> = (0..TAIL)
+                            .map(|k| {
+                                let a = (235.0 * (1.0 - k as f32 / TAIL as f32)).max(14.0);
+                                painter.layout_no_wrap(
+                                    "0".to_owned(),
+                                    font.clone(),
+                                    Color32::from_rgba_unmultiplied(180, 255, 180, a as u8),
+                                )
+                            })
+                            .collect();
+                        let head = painter.layout_no_wrap(
+                            "1".to_owned(),
+                            font.clone(),
+                            Color32::from_rgb(210, 255, 210),
+                        );
+                        tail.push(head.clone());
+                        for i in 0..cols {
+                            let y0 = drops.get(i as usize).copied().unwrap_or(0);
+                            let x = rect.left() + i as f32 * CELL_W + 3.0;
+                            for k in 0..=TAIL {
+                                let gy = y0 - (TAIL - k);
+                                if gy < 0 {
+                                    continue;
+                                }
+                                let py = rect.top() + gy as f32 * CELL_H;
+                                if py > rect.bottom() {
+                                    continue;
+                                }
+                                let g = tail[k as usize].clone();
+                                painter.galley(egui::pos2(x, py), g, Color32::WHITE);
+                            }
+                        }
+                        let _ = rows;
+                    });
+                vctx.request_repaint_after(std::time::Duration::from_millis(50));
+                // 原版：左键双击或 ESC 退出
+                if vctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
+                    close_now = true;
+                }
+                if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close_now = true;
+                }
+                vctx.input(|i| !i.viewport().close_requested()) && !close_now
+            },
+        );
+
+        if close_now {
+            self.active = false;
+            self.drops.clear();
+            platform::keep_awake(false);
+            self.msg = Some("文字雨已关闭".to_owned());
+            return;
+        }
+
+        // 50ms 一步，跟原版节奏一致
+        let due = self
+            .last_step
+            .map(|t| t.elapsed() >= std::time::Duration::from_millis(50))
+            .unwrap_or(true);
+        if due {
+            self.step();
+            self.last_step = Some(std::time::Instant::now());
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn rand_small(rows: i32) -> i32 {
+    use rand::Rng;
+    rand::thread_rng().gen_range(0..rows.max(1))
 }

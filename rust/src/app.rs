@@ -288,6 +288,8 @@ impl App {
                 self.remember(id);
                 self.hub.start_fake_lock(ctx);
             }
+            // 原版文字雨是底部工具栏的开关按钮，不进“最近使用”
+            "matrix" => self.hub.start_rain(ctx),
             _ => self.open(id),
         }
     }

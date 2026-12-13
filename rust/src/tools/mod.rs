@@ -135,7 +135,7 @@ impl Hub {
             "cheatsheet" => self.cheat.ui(ui),
             "adb" => self.adb.ui(ui),
             "lockscreen" => self.lock.ui(ui),
-            "matrix" => self.matrix.ui(ui),
+            "matrix" => self.matrix.ui(ui, ctx),
             "image" => self.image.ui(ui),
             "reminder" => self.reminder.ui(ui),
             "s3" => self.s3.ui(ui),
@@ -179,6 +179,12 @@ impl Hub {
     pub fn tick_overlays(&mut self, ctx: &egui::Context) {
         self.picker.tick(ctx);
         self.flock.tick(ctx);
+        self.matrix.tick(ctx);
+    }
+
+    /// 文字雨：全屏代码雨覆盖层
+    pub fn start_rain(&mut self, ctx: &egui::Context) {
+        self.matrix.start(ctx);
     }
 
     /// 全局热键 / 托盘菜单直达：直接拉起截图遮罩

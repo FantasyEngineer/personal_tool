@@ -26,6 +26,7 @@ pub mod fakelock;
 pub mod picker;
 pub mod pin;
 pub mod process;
+pub mod rapidocr;
 pub mod regex_tool;
 pub mod reminder;
 pub mod s3;

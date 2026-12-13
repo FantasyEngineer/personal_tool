@@ -55,6 +55,8 @@ impl OcrTool {
     fn start(&mut self, ctx: &egui::Context, job: Job) {
         let lang = LANGS[self.lang].1.to_owned();
         let hover_secs = self.hover_secs;
+        // 识别引擎按设置来：system / rapidocr / llm（llm 暂未接入，走系统）
+        let mode = crate::config::load().ocr_mode.unwrap_or_else(|| "system".to_owned());
         self.busy = true;
         self.text.clear();
         self.source.clear();
@@ -79,6 +81,11 @@ impl OcrTool {
                 let started = Instant::now();
                 let (shot, label) = match job {
                     Job::Bytes { label, bytes } => {
+                        if mode == "rapidocr" {
+                            let shot = bytes_to_shot(&bytes)?;
+                            let text = crate::tools::rapidocr::recognize(&shot)?;
+                            return Ok((text, started.elapsed().as_millis(), Some(shot), label));
+                        }
                         let text = platform::ocr_png(&bytes, &lang)?;
                         return Ok((text, started.elapsed().as_millis(), None, label));
                     }
@@ -94,7 +101,11 @@ impl OcrTool {
                     }
                 };
 
-                let text = recognize_shot(&shot, &lang)?;
+                let text = if mode == "rapidocr" {
+                    crate::tools::rapidocr::recognize(&shot)?
+                } else {
+                    recognize_shot(&shot, &lang)?
+                };
                 Ok((text, started.elapsed().as_millis(), Some(shot), label))
             })();
 
@@ -156,7 +167,10 @@ impl OcrTool {
 
         widgets::hint(
             ui,
-            "用 Windows 自带 OCR 引擎，本机处理不联网；识别窗口时会自动最小化本程序，鼠标停在哪个窗口就截哪个",
+            &format!(
+                "当前引擎：{}（在「设置 → 文字识别」里切换）；识别窗口时会自动最小化本程序，鼠标停在哪个窗口就截哪个",
+                engine_name()
+            ),
         );
         ui.add_space(6.0);
 
@@ -321,4 +335,25 @@ fn wait_for_window(hover_secs: f32) -> Result<isize, String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Err("等了 30 秒没有选到窗口".to_owned())
+}
+/// 当前设置的引擎名字（给界面显示用）
+fn engine_name() -> &'static str {
+    let mode = crate::config::load().ocr_mode.unwrap_or_else(|| "system".to_owned());
+    match mode.as_str() {
+        "rapidocr" => "RapidOCR 离线引擎",
+        "llm" => "大模型接口（未接入，临时用系统 OCR）",
+        _ => "Windows 自带 OCR",
+    }
+}
+
+/// 选图片识别时，把 PNG/JPG 字节解成统一的 RGBA 位图
+fn bytes_to_shot(bytes: &[u8]) -> Result<Shot, String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("图片解码失败：{e}"))?
+        .to_rgba8();
+    Ok(Shot {
+        w: img.width() as usize,
+        h: img.height() as usize,
+        px: img.into_raw(),
+    })
 }

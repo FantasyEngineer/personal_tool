@@ -603,21 +603,34 @@ impl ShotTool {
         };
         // 词框坐标来自"选区裁剪图"的物理像素，除以 ppp 得到屏幕点
         let scale = ctx.pixels_per_point().max(0.5);
+        let use_rapid = crate::config::load().ocr_mode.as_deref() == Some("rapidocr")
+            && crate::tools::rapidocr::ready();
         self.ocr_busy = true;
         self.ocr_words.clear();
         self.ocr_sel = None;
         self.ocr_status = Some("正在识别所选区域文字… · Esc 取消".to_owned());
         std::thread::spawn(move || {
-            let res = match platform::ocr_png_words(&png, "zh-Hans") {
+            let picked: Result<(String, Vec<(String, (f32, f32, f32, f32))>), String> = if use_rapid {
+                crate::tools::rapidocr::recognize_words(&img)
+            } else {
+                platform::ocr_png_words(&png, "zh-Hans").map(|(text, words)| {
+                    let v = words
+                        .into_iter()
+                        .map(|w| (w.text, (w.x, w.y, w.w, w.h)))
+                        .collect();
+                    (text, v)
+                })
+            };
+            let res = match picked {
                 Ok((text, words)) => {
                     let mapped = words
                         .into_iter()
-                        .map(|w| {
+                        .map(|(t, (x, y, w, h))| {
                             let r = egui::Rect::from_min_size(
-                                egui::pos2(ox + w.x / scale, oy + w.y / scale),
-                                egui::vec2(w.w / scale, w.h / scale),
+                                egui::pos2(ox + x / scale, oy + y / scale),
+                                egui::vec2(w / scale, h / scale),
                             );
-                            (w.text, r)
+                            (t, r)
                         })
                         .collect::<Vec<_>>();
                     Ok((text, mapped))
@@ -647,12 +660,37 @@ impl ShotTool {
 
     /// 取词拼成文本：中文之间不加空格，西文之间加空格
     fn ocr_text(&self, picked: &[usize]) -> String {
-        let words: Vec<&str> = if picked.is_empty() {
-            self.ocr_words.iter().map(|(t, _)| t.as_str()).collect()
+        // 同一行的词直接拼，换行处补 \n：识别结果按行读，别糊成一长条
+        let idxs: Vec<usize> = if picked.is_empty() {
+            (0..self.ocr_words.len()).collect()
         } else {
-            picked.iter().map(|i| self.ocr_words[*i].0.as_str()).collect()
+            picked.to_vec()
         };
-        join_words(&words)
+        let mut out = String::new();
+        let mut prev: Option<Rect> = None;
+        for i in idxs {
+            let Some((t, r)) = self.ocr_words.get(i) else {
+                continue;
+            };
+            if let Some(p) = prev {
+                let overlap = r.min.y.max(p.min.y) < r.max.y.min(p.max.y) - r.height() * 0.3;
+                if overlap {
+                    if r.min.x - p.max.x > r.height() * 1.2 {
+                        // 同一行但中间隔着一大块（左栏/右栏），用制表符分开
+                        out.push('\t');
+                    } else if let (Some(a), Some(b)) = (out.chars().last(), t.chars().next()) {
+                        if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
+                            out.push(' ');
+                        }
+                    }
+                } else {
+                    out.push('\n');
+                }
+            }
+            out.push_str(t);
+            prev = Some(*r);
+        }
+        out
     }
 
     fn copy_ocr_pick(&mut self) {
@@ -1449,15 +1487,25 @@ impl ShotTool {
             }
         }
 
-        // 状态行（OCR 提示）
+        // 状态行（OCR 提示）：画在工具条下方的一小条深色胶囊上，别再重涂工具条本体，
+        // 否则会把图标整片盖成一块白板。
         if let Some(status) = self.ocr_status.clone() {
-            p.rect_filled(bar.expand2(egui::vec2(0.0, 0.0)), 6.0, Color32::WHITE);
+            let font = egui::FontId::proportional(12.5);
+            let tw = p
+                .layout_no_wrap(status.clone(), font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let pill = Rect::from_min_size(
+                egui::pos2(bar.min.x + 2.0, bar.max.y + 6.0),
+                egui::vec2(tw + 16.0, 22.0),
+            );
+            p.rect_filled(pill, 4.0, HINT_BG);
             p.text(
-                egui::pos2(bar.min.x + 8.0, bar.max.y + 6.0),
-                egui::Align2::LEFT_TOP,
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
                 status,
-                egui::FontId::proportional(12.0),
-                SUBTLE,
+                font,
+                Color32::WHITE,
             );
         }
         action

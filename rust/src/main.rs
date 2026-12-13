@@ -46,6 +46,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // 隐藏的自检入口：toolbox-rs.exe --rapid-ocr <图片>，结果写 %TEMP%\tb-rapid.txt
+    if let Some(pos) = std::env::args().position(|a| a == "--rapid-ocr") {
+        rapid_ocr_test(std::env::args().nth(pos + 1));
+        return Ok(());
+    }
+
     // 命令行退出：toolbox-rs.exe --quit（给快捷方式 / 脚本用）
     if std::env::args().any(|a| a == "--quit") {
         ipc::send("quit");
@@ -163,4 +169,40 @@ fn selftest() {
         let _ = f.write_all(report.as_bytes());
     }
     print!("{report}");
+}
+fn rapid_ocr_test(path: Option<String>) {
+    let file = path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("tb-shot.png"));
+    let mut report = String::new();
+    report.push_str(&format!("image: {}\n", file.display()));
+    report.push_str(&format!("engine ready: {}\n", tools::rapidocr::ready()));
+    report.push_str(&format!("engine dir: {}\n", tools::rapidocr::location_hint()));
+    match image::open(&file) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let shot = platform::Shot {
+                w: rgba.width() as usize,
+                h: rgba.height() as usize,
+                px: rgba.into_raw(),
+            };
+            report.push_str(&format!("size: {} x {}\n", shot.w, shot.h));
+            let started = std::time::Instant::now();
+            match tools::rapidocr::recognize(&shot) {
+                Ok(text) => {
+                    report.push_str(&format!(
+                        "ocr: OK {} chars in {:?}\n--- text ---\n{}\n",
+                        text.chars().count(),
+                        started.elapsed(),
+                        text
+                    ));
+                }
+                Err(e) => report.push_str(&format!("ocr: FAIL {e}\n")),
+            }
+        }
+        Err(e) => report.push_str(&format!("open image: FAIL {e}\n")),
+    }
+    let out = std::env::temp_dir().join("tb-rapid.txt");
+    let _ = std::fs::write(&out, &report);
+    eprintln!("{report}");
 }

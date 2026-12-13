@@ -106,6 +106,8 @@ pub struct App {
     ocr_key: String,
     ocr_model: String,
     ocr_msg: String,
+    ocr_installing: bool,
+    ocr_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     s3_msg: String,
 
     // 二级页面的底部标签
@@ -188,6 +190,8 @@ impl App {
             ocr_key: settings.ocr_api_key.clone().unwrap_or_default(),
             ocr_model: settings.ocr_model.clone().unwrap_or_default(),
             ocr_msg: String::new(),
+            ocr_installing: false,
+            ocr_rx: None,
             s3_msg: String::new(),
             page_tabs: std::collections::HashMap::new(),
             renaming: None,
@@ -945,8 +949,7 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .frame(frame)
-            .default_size([660.0, 590.0])
-            .min_width(600.0)
+            .fixed_size([620.0, 558.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -981,13 +984,27 @@ impl App {
                 ui.separator();
                 ui.add_space(10.0);
 
-                match self.set_tab {
-                    0 => self.set_general(ui, ctx),
-                    1 => self.set_hotkeys(ui),
-                    2 => self.set_ocr(ui),
-                    _ => self.set_s3(ui),
+                // 固定内容区高度：四个页签高度不一样，但窗口高度不能跟着跳
+                const PAGE_H: f32 = 475.0;
+                let page_w = ui.available_width();
+                let y0 = ui.cursor().min.y;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(page_w, PAGE_H),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| match self.set_tab {
+                        0 => self.set_general(ui, ctx),
+                        1 => self.set_hotkeys(ui),
+                        2 => self.set_ocr(ui),
+                        _ => self.set_s3(ui),
+                    },
+                );
+                // allocate_ui 只按内容实际高度占位，这里把不足的高度补齐，保证切页签窗口不跳
+                let used = ui.cursor().min.y - y0;
+                if used < PAGE_H {
+                    ui.add_space(PAGE_H - used);
                 }
             });
+
         if !open {
             self.show_settings = false;
         }
@@ -1273,9 +1290,16 @@ impl App {
             }
         }
 
+        Self::group_title(ui, "全局快捷键");
+        ui.add_space(2.0);
+        widgets::hint(
+            ui,
+            "工具箱运行时，在其他应用中也可使用。点击右侧按键框，直接按下新的组合键。",
+        );
+        ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .max_height(392.0)
+            .max_height(268.0)
             .show(ui, |ui| {
         for (i, (action, name, desc)) in config::HOTKEY_ACTIONS.iter().enumerate() {
             let frame = egui::Frame::none()
@@ -1367,52 +1391,152 @@ impl App {
 
     fn set_ocr(&mut self, ui: &mut egui::Ui) {
         let pal = Pal::of(self.dark);
+
+        // 安装线程的回执
+        if let Some(rx) = self.ocr_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.ocr_msg = msg;
+                    self.ocr_installing = false;
+                }
+                Ok(Err(e)) => {
+                    self.ocr_msg = e;
+                    self.ocr_installing = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ocr_rx = Some(rx);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ocr_installing = false;
+                    self.ocr_msg = "安装线程异常结束".to_owned();
+                }
+            }
+        }
+
+        Self::group_title(ui, "识别引擎");
+        ui.add_space(4.0);
         widgets::hint(
             ui,
-            "选择截图取字的识别引擎。默认用系统自带 OCR，离线、免安装、速度最快。",
+            "截图识别只使用下面选中的那一个引擎：不自动降级，也不会在识别过程中下载任何东西。\n选中的引擎缺少运行库或接口参数时，识别会直接报错并提示回到这里处理。",
         );
-        ui.add_space(6.0);
-        ui.radio_value(&mut self.ocr_mode, 0, "本地：系统 OCR（Windows 自带，离线）");
-        ui.radio_value(&mut self.ocr_mode, 1, "RapidOCR 离线引擎（约 100MB）");
-        ui.radio_value(&mut self.ocr_mode, 2, "大模型接口（需填写地址、Key、模型）");
-        widgets::hint(ui, "当前版本内置系统 OCR；RapidOCR 与大模型接口尚未接入，选了也走系统 OCR。");
+        ui.add_space(4.0);
 
-        ui.add_space(10.0);
+        ui.radio_value(
+            &mut self.ocr_mode,
+            0,
+            "本地：系统 OCR（本机自带，免下载；中文识别需系统已装中文语言包）",
+        );
+        ui.radio_value(
+            &mut self.ocr_mode,
+            1,
+            "本地：RapidOCR 离线引擎（需先下载运行库，约 100 MB）",
+        );
+
+        // RapidOCR 状态行 + 下载引擎
         ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            let ready = crate::tools::rapidocr::ready();
+            let state = if ready {
+                format!("已就绪：{}", crate::tools::rapidocr::location_hint())
+            } else if self.ocr_installing {
+                "正在安装运行库…".to_owned()
+            } else {
+                "未安装运行库".to_owned()
+            };
+            ui.add_sized(
+                [ui.available_width() - 96.0, 26.0],
+                egui::Label::new(egui::RichText::new(state).size(12.0).color(pal.muted))
+                    .truncate(),
+            );
+            ui.add_enabled_ui(!self.ocr_installing && !ready, |ui| {
+                if ui
+                    .add_sized([88.0, 26.0], egui::Button::new(egui::RichText::new("下载引擎").size(12.0)))
+                    .clicked()
+                {
+                    self.ocr_installing = true;
+                    self.ocr_msg = "开始安装运行库…".to_owned();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.ocr_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let mut report = |msg: &str| {
+                            let _ = msg;
+                        };
+                        let res = crate::tools::rapidocr::install(&mut report);
+                        let _ = tx.send(res);
+                    });
+                }
+            });
+            if self.ocr_installing {
+                ui.spinner();
+            }
+        });
+
+        ui.radio_value(
+            &mut self.ocr_mode,
+            2,
+            "大模型识别（需填写接口地址 / API Key / 模型，按调用计费）",
+        );
+
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
             ui.label(egui::RichText::new("接口地址").size(12.0));
-            theme::field(ui, &pal, &mut self.ocr_base, 360.0, "https://…/v1");
+            theme::field(ui, &pal, &mut self.ocr_base, 300.0, "https://api.openai.com/v1");
         });
         ui.horizontal(|ui| {
+            ui.add_space(24.0);
             ui.label(egui::RichText::new("API Key").size(12.0));
-            theme::pass_field(ui, &pal, &mut self.ocr_key, 360.0, "sk-…");
+            theme::pass_field(ui, &pal, &mut self.ocr_key, 300.0, "sk-…");
         });
         ui.horizontal(|ui| {
+            ui.add_space(24.0);
             ui.label(egui::RichText::new("模型").size(12.0));
-            theme::field(ui, &pal, &mut self.ocr_model, 360.0, "如 qwen-vl-ocr");
+            theme::field(ui, &pal, &mut self.ocr_model, 300.0, "gpt-4o-mini");
         });
 
         ui.add_space(8.0);
-        widgets::hint(ui, "当前使用：系统 OCR（Windows.Media.Ocr）");
+        Self::group_title(ui, "识别结果");
+        ui.add_space(4.0);
+        let using = match self.ocr_mode {
+            1 => {
+                if crate::tools::rapidocr::ready() {
+                    "当前使用：RapidOCR 离线引擎（PP-OCRv6）"
+                } else {
+                    "当前使用：RapidOCR（缺少运行库，识别会报错）"
+                }
+            }
+            2 => "当前使用：大模型接口（本版未接入，识别会走系统 OCR）",
+            _ => "当前使用：系统 OCR（Windows.Media.Ocr）",
+        };
+        widgets::hint(ui, using);
         if !self.ocr_msg.is_empty() {
             widgets::hint(ui, &self.ocr_msg);
         }
-        ui.add_space(8.0);
-        if theme::primary_button(ui, &pal, "保存识别设置", 112.0).clicked() {
-            let mut s = config::load();
-            s.ocr_mode = Some(
-                match self.ocr_mode {
-                    1 => "rapidocr",
-                    2 => "llm",
-                    _ => "system",
-                }
-                .to_owned(),
-            );
-            s.ocr_base_url = Some(self.ocr_base.clone());
-            s.ocr_api_key = Some(self.ocr_key.clone());
-            s.ocr_model = Some(self.ocr_model.clone());
-            config::save(&s);
-            self.ocr_msg = "识别设置已保存".to_owned();
-        }
+
+        ui.add_space(10.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 32.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+            if theme::primary_button(ui, &pal, "保存识别设置", 112.0).clicked() {
+                let mut s = config::load();
+                s.ocr_mode = Some(
+                    match self.ocr_mode {
+                        1 => "rapidocr",
+                        2 => "llm",
+                        _ => "system",
+                    }
+                    .to_owned(),
+                );
+                s.ocr_base_url = Some(self.ocr_base.clone());
+                s.ocr_api_key = Some(self.ocr_key.clone());
+                s.ocr_model = Some(self.ocr_model.clone());
+                config::save(&s);
+                self.ocr_msg = "识别设置已保存".to_owned();
+            }
+            },
+        );
     }
 
     // ---------------- 对象存储 ----------------

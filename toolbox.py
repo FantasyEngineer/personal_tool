@@ -15127,8 +15127,9 @@ class ToolboxWindow(QMainWindow):
         self.history_mode = "recent"
         self.usage_history = []
         self.search_history = []
-        # 一行能塞几个就塞几个，宽窗口最多摆到 24 个，再多就走「全部」菜单
-        self.max_history = 24
+        # 历史记录不再按条数截断，展示时也不按宽度丢弃：胶囊照文字铺开，放不下换行
+        self._history_height = 76
+        self._history_refreshing = False
         self.history_widget = QWidget()
         self.history_widget.setObjectName("historyPanel")
         self.history_widget.setAttribute(Qt.WA_StyledBackground, True)
@@ -15183,10 +15184,10 @@ class ToolboxWindow(QMainWindow):
         history_header.addWidget(self.history_more)
         history_layout.addLayout(history_header)
 
-        self.history_row = QHBoxLayout()
-        self.history_row.setContentsMargins(0, 0, 0, 0)
-        self.history_row.setSpacing(6)
-        history_layout.addLayout(self.history_row)
+        # 胶囊手动排布：按文字宽度从左往右铺，超出就换行，面板高度跟着行数走
+        self.history_flow = QWidget()
+        self.history_flow.setFixedHeight(28)
+        history_layout.addWidget(self.history_flow)
         history_layout.addStretch()
         self.history_widget.installEventFilter(self)
         self._history_layout_timer = QTimer(self)
@@ -16207,7 +16208,7 @@ class ToolboxWindow(QMainWindow):
                         name = TOOL_RENAMES.get(name, name)
                         if name in self._tool_callbacks and name not in names:
                             names.append(name)
-                    return names[:self.max_history]
+                    return names
         except (OSError, ValueError):
             pass
         return []
@@ -16258,7 +16259,7 @@ class ToolboxWindow(QMainWindow):
     def _add_to_history(self, tool_name):
         if tool_name not in self._tool_callbacks:
             return
-        self.usage_history = ([tool_name] + [name for name in self.usage_history if name != tool_name])[:self.max_history]
+        self.usage_history = [tool_name] + [name for name in self.usage_history if name != tool_name]
         self._save_launcher_history("recent")
         if self.history_mode == "recent":
             self._refresh_history_display()
@@ -16268,7 +16269,7 @@ class ToolboxWindow(QMainWindow):
         if collapsed == self._history_collapsed:
             return
         self._history_collapsed = collapsed
-        target = 0 if collapsed else 76
+        target = 0 if collapsed else self._history_height
         self._history_anim.stop()
         # 动画期间必须允许高度自由变化，结束后再固定成 76 让布局给足空间
         self.history_widget.setMinimumHeight(0)
@@ -16288,7 +16289,7 @@ class ToolboxWindow(QMainWindow):
             self.history_widget.setMaximumHeight(0)
             self.history_widget.setVisible(False)
         else:
-            self.history_widget.setFixedHeight(76)
+            self.history_widget.setFixedHeight(self._history_height)
 
     def _set_history_mode(self, mode):
         self.history_mode = mode
@@ -16311,55 +16312,70 @@ class ToolboxWindow(QMainWindow):
             self._history_layout_timer.start()
 
     def _refresh_history_display(self):
-        while self.history_row.count():
-            widget = self.history_row.takeAt(0).widget()
-            if widget:
-                widget.hide()
-                widget.deleteLater()
-        mode = self.history_mode
-        items = self._history_items(mode)
-        self.history_more.setText("全部 (%d)" % len(items) if items else "全部")
-        self.history_more.setEnabled(bool(items))
-        if not items:
-            text = "打开工具后会出现在这里" if mode == "recent" else "确认搜索后保留记录，不记录输入过程"
-            hint = QLabel(text)
-            hint.setFixedHeight(28)
-            hint.setFont(ui_font(10, 12))
-            hint.setStyleSheet("color: #9AA7B8;")
-            self.history_row.addWidget(hint)
-        margins = self.history_widget.layout().contentsMargins()
-        available = max(0, self.history_widget.contentsRect().width()
-                        - margins.left() - margins.right())
-        gap = self.history_row.spacing()
-        placed = 0
-        for value in items:
-            btn = QPushButton()
-            btn.setFont(ui_font(10, 12))
-            natural = min(168, btn.fontMetrics().horizontalAdvance(value) + 26)
-            budget = available if placed == 0 else available - gap
-            # 一行铺满：放不下就不放了，绝不换行，剩下的交给「全部 (N)」菜单
-            if budget < 40:
-                btn.deleteLater()
-                break
-            width = min(natural, budget)
-            btn.setText(btn.fontMetrics().elidedText(value, Qt.ElideRight, width - 22).replace("&", "&&"))
-            btn.setFixedSize(width, 28)
-            btn.setProperty("historyValue", value)
-            btn.setToolTip(value + "\n" + ("点击打开工具" if mode == "recent" else "点击重新搜索") + " · 右键移除")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet("""
-                QPushButton { background: #EDF3FC; border: 1px solid #DDE7F6;
-                    border-radius: 14px; padding: 0 10px; color: #526A8C; }
-                QPushButton:hover { background: #F0F5FF; border-color: #1A73E8; color: #1A73E8; }
-            """)
-            btn.clicked.connect(lambda _checked, m=mode, v=value: self._use_history_entry(m, v))
-            btn.setContextMenuPolicy(Qt.CustomContextMenu)
-            btn.customContextMenuRequested.connect(
-                lambda pos, b=btn, m=mode, v=value: self._show_history_context(m, v, b.mapToGlobal(pos)))
-            self.history_row.addWidget(btn)
-            placed += 1
-            available -= width + gap
-        self.history_row.addStretch()
+        if self._history_refreshing:
+            return
+        self._history_refreshing = True
+        try:
+            for child in self.history_flow.findChildren(QWidget):
+                child.hide()
+                child.deleteLater()
+            mode = self.history_mode
+            items = self._history_items(mode)
+            self.history_more.setText("全部 (%d)" % len(items) if items else "全部")
+            self.history_more.setEnabled(bool(items))
+            margins = self.history_widget.layout().contentsMargins()
+            available = max(0, self.history_widget.contentsRect().width()
+                            - margins.left() - margins.right())
+            chip_h, gap, row_gap = 28, 6, 6
+            x = y = 0
+            rows = 1
+            if not items:
+                text = "打开工具后会出现在这里" if mode == "recent" else "确认搜索后保留记录，不记录输入过程"
+                hint = QLabel(self.history_flow)
+                hint.setText(text)
+                hint.setFixedHeight(chip_h)
+                hint.setFont(ui_font(10, 12))
+                hint.setStyleSheet("color: #9AA7B8;")
+                hint.move(0, 0)
+                hint.show()
+            else:
+                for value in items:
+                    btn = QPushButton(self.history_flow)
+                    btn.setFont(ui_font(10, 12))
+                    # 按文字自然宽度定尺寸，不截断也不设上限；一行放不下就换行，全部铺出来
+                    natural = btn.fontMetrics().horizontalAdvance(value) + 26
+                    width = natural if available <= 0 else min(natural, available)
+                    width = max(40, width)
+                    if x > 0 and x + width > available:
+                        x = 0
+                        y += chip_h + row_gap
+                        rows += 1
+                    btn.setText(value.replace("&", "&&"))
+                    btn.setFixedSize(width, chip_h)
+                    btn.move(x, y)
+                    btn.setProperty("historyValue", value)
+                    btn.setToolTip(value + "\n" + ("点击打开工具" if mode == "recent" else "点击重新搜索") + " · 右键移除")
+                    btn.setCursor(Qt.PointingHandCursor)
+                    btn.setStyleSheet("""
+                        QPushButton { background: #EDF3FC; border: 1px solid #DDE7F6;
+                            border-radius: 14px; padding: 0 10px; color: #526A8C; }
+                        QPushButton:hover { background: #F0F5FF; border-color: #1A73E8; color: #1A73E8; }
+                    """)
+                    btn.clicked.connect(lambda _checked, m=mode, v=value: self._use_history_entry(m, v))
+                    btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                    btn.customContextMenuRequested.connect(
+                        lambda pos, b=btn, m=mode, v=value: self._show_history_context(m, v, b.mapToGlobal(pos)))
+                    btn.show()
+                    x += width + gap
+            flow_h = rows * chip_h + (rows - 1) * row_gap
+            self.history_flow.setFixedHeight(flow_h)
+            header_h = max(22, self.history_tabs["recent"].height())
+            total = margins.top() + header_h + 6 + flow_h + margins.bottom()
+            self._history_height = total
+            if not getattr(self, "_history_collapsed", False):
+                self.history_widget.setFixedHeight(total)
+        finally:
+            self._history_refreshing = False
 
     def _populate_history_menu(self):
         self.history_menu.clear()

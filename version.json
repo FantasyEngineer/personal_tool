@@ -1,38 +1,38 @@
 {
-  "version": "1.0.71",
-  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/Toolbox-macos.zip",
-  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/Toolbox-windows.zip",
-  "changelog": "- 截图新增窗口吸附：鼠标悬停时整窗高亮并显示尺寸角标、光标变手型，单击直接选中整个窗口，拖动仍是自由框选（Windows 走 EnumWindows + DWMWA_EXTENDED_FRAME_BOUNDS，macOS 走 CGWindowList，取不到时自动退化为纯框选）\n- 截图/长截图收尾不再抢前台：原本在其他应用里操作时，主窗口只放回原位并压到后面，不弹到最前",
+  "version": "1.0.72",
+  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/Toolbox-macos.zip",
+  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/Toolbox-windows.zip",
+  "changelog": "- 修复 Windows 截图窗口吸附完全失效：_win_to_logical 收到 ctypes RECT 却按 QRect 调用 center()，异常被静默吞掉导致枚举结果恒为空；现先转 QRect 再按显示器 DPI 折算\n- 截图悬停整窗高亮、单击选中整窗在 Windows 上恢复可用，macOS 不受影响\n- 同步 Gitee 与 GitHub 两端 main：窗口吸附特性此前只进了 GitHub",
   "ocr_runtime": {
-    "version": "1.0.71",
+    "version": "1.0.72",
     "windows": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/ocr-runtime-windows.zip",
-      "sha256": "3bf6a5e410ae97cbfbfc4101ac5f63a486aec58d2cdf7362774e2c8fbcc233ca",
-      "size": 96623634
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/ocr-runtime-windows.zip",
+      "sha256": "e5689fa4382c9a3ecda64393d397749d3d67d409b72d3917bcf80455b1224568",
+      "size": 96623633
     },
     "windows_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/ocr-runtime-windows.zip",
-      "sha256": "3bf6a5e410ae97cbfbfc4101ac5f63a486aec58d2cdf7362774e2c8fbcc233ca",
-      "size": 96623634
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/ocr-runtime-windows.zip",
+      "sha256": "e5689fa4382c9a3ecda64393d397749d3d67d409b72d3917bcf80455b1224568",
+      "size": 96623633
     },
     "windows_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/ocr-runtime-windows-312.zip",
-      "sha256": "47db9079912c9251f0d5fd5b59e9c7e334df26948c9af5d5e6ca0f027912a240",
-      "size": 96548732
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/ocr-runtime-windows-312.zip",
+      "sha256": "36849edf17b12eb3dad1fec676adedc545cc560740397cc4d140b2adbcbaf1d1",
+      "size": 96548729
     },
     "macos": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/ocr-runtime-macos.zip",
-      "sha256": "f31c66c0077b72c0bb24742b94c3c49b3cd4fbeda0140179bbf5f9b8ea3dd694",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/ocr-runtime-macos.zip",
+      "sha256": "019c90bb3af596891209cb27118d14db08113596c0f8d34ea454dc58cfc656c5",
       "size": 83249730
     },
     "macos_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/ocr-runtime-macos.zip",
-      "sha256": "f31c66c0077b72c0bb24742b94c3c49b3cd4fbeda0140179bbf5f9b8ea3dd694",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/ocr-runtime-macos.zip",
+      "sha256": "019c90bb3af596891209cb27118d14db08113596c0f8d34ea454dc58cfc656c5",
       "size": 83249730
     },
     "macos_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.71/ocr-runtime-macos-312.zip",
-      "sha256": "c4c9127c6a8e6d04c763b223220d8ca529a1c1ab6c84789486060c2653dd6ae6",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.72/ocr-runtime-macos-312.zip",
+      "sha256": "b672f043f605bde023b25a37b1aa600777b8f3e2ff0d4af682c04cc189f10ff7",
       "size": 83238558
     }
   }

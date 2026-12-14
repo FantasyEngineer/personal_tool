@@ -5291,6 +5291,7 @@ class ScreenshotTool(QObject):
                 for window in windows:
                     window_show_without_activating(window, keep_back=True)
                 setattr(self.main, "_raise_quiet_until", quiet_until)
+                _mac_hold_back(self.main, self._prev_pid)
         self._prev_pid = None
         self._prev_hwnd = None
         self._prev_own = True
@@ -15049,6 +15050,32 @@ class S3BrowserWindow(QDialog):
         dialog.activateWindow()
 
 
+def _mac_hold_back(window, prev_pid, delays=(0, 90, 260, 600)):
+    """macOS 收尾时把前台交还给上一个应用，并让本应用窗口留在后面。
+
+    window.show() 在 macOS 上会激活本应用，而 Cocoa 的窗口排序要到事件循环下一轮
+    才真正生效，所以「先 show 再把上一个应用激活回来」经常被打回来，主窗口还是被顶到
+    最前面。这里在几百毫秒内多校正几次：只要前台变回自己，就把上一个应用再激活一次，
+    并把自己的窗口重新 orderBack。
+    """
+    if platform.system() != "Darwin" or not prev_pid:
+        return
+
+    def step():
+        try:
+            if not window.isVisible():
+                return
+        except RuntimeError:
+            return
+        if _mac_frontmost_pid() is None:
+            # 前台是自己（或探测不到）：把上一个应用请回前台
+            _mac_reactivate(prev_pid)
+        window_show_without_activating(window, keep_back=True)
+
+    for delay in delays:
+        QTimer.singleShot(delay, step)
+
+
 class ToolboxWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -15587,6 +15614,7 @@ class ToolboxWindow(QMainWindow):
         if keep_back:
             window_show_without_activating(self, keep_back=True)
             self._raise_quiet_until = time.monotonic() + 1.2
+            _mac_hold_back(self, prev_pid)
         self._long_prev_pid = None
         self._long_prev_hwnd = None
         self._long_prev_own = True

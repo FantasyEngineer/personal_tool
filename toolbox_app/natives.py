@@ -539,7 +539,9 @@ def _win_window_rects():
                 return True
             if rect.right - rect.left < MIN_WINDOW_SIDE or rect.bottom - rect.top < MIN_WINDOW_SIDE:
                 return True
-            logical = _win_to_logical(rect, monitors)
+            physical = QRect(int(rect.left), int(rect.top),
+                             int(rect.right - rect.left), int(rect.bottom - rect.top))
+            logical = _win_to_logical(physical, monitors)
             if logical is not None:
                 result.append((logical, title_of(hwnd)))
         except Exception:

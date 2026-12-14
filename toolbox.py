@@ -88,6 +88,7 @@ from toolbox_app.natives import (
     _mac_cover_menu_bar, _mac_picker_nonactivating, _mac_is_cocoa,
     _mac_frontmost_pid, _mac_reactivate, _mac_activate_app,
     mac_input_access, mac_request_post_event_access,
+    window_rects_in, window_at, window_show_without_activating,
 )
 from toolbox_app.kit.sysinfo import (
     collect_system_info, get_effective_ip, get_system_stats, human_mem, kill_process,
@@ -3526,6 +3527,11 @@ class CaptureOverlay(QWidget):
         self._origin = None
         self._drag = None
         self._start_rect = QRect()
+        self._windows = []          # 屏幕上的顶层窗口 [(QRect, 标题)]，覆盖层内部坐标
+        self._hover_window = QRect()
+        self._hover_title = ""
+        self._click_window = QRect()
+        self._press_point = None
         self._mode = "select"
         self._color = QColor("#F44336")
         self._width = 2
@@ -3629,6 +3635,32 @@ class CaptureOverlay(QWidget):
         self._pixel_timer.setInterval(40)
         self._pixel_timer.timeout.connect(self._update_pixel)
         self._pixel_timer.start()
+        QTimer.singleShot(0, self._load_windows)
+
+    def _load_windows(self):
+        """打开截图时抓一次窗口矩形：悬停高亮、单击直接选中整个窗口。
+
+        原生接口取不到（权限不足 / 不支持的桌面）就留空，退回纯框选，不影响原有流程。
+        """
+        try:
+            self._windows = window_rects_in(self.geometry())
+        except Exception:
+            self._windows = []
+        self.update()
+
+    def _window_at(self, point):
+        """光标下可以「整窗选中」的窗口；已有选区或用绘图工具时不做窗口吸附。"""
+        if not self._windows or self._mode != "select" or not self._selection.isEmpty():
+            return QRect()
+        return window_at(self._windows, point)
+
+    def _title_for(self, rect):
+        if rect.isEmpty():
+            return ""
+        for window_rect, title in self._windows:
+            if window_rect == rect:
+                return title
+        return ""
 
     def _update_pixel(self, point=None):
         point = self.mapFromGlobal(QCursor.pos()) if point is None else point
@@ -3992,6 +4024,25 @@ class CaptureOverlay(QWidget):
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self.desktop)
         painter.fillRect(self.rect(), QColor(0, 0, 0, 105))
+        if self._selection.isEmpty() and not self._ocr_mode and not self._hover_window.isEmpty() \
+                and not self._ocr_busy:
+            # 悬停在某个窗口上：整窗照亮，点一下就能直接选中
+            hover = self._hover_window
+            painter.save()
+            painter.setClipRect(hover)
+            painter.drawPixmap(0, 0, self.desktop)
+            painter.restore()
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#2684FF"), 2))
+            painter.drawRect(hover.adjusted(1, 1, -1, -1))
+            label = "%d × %d" % (hover.width(), hover.height())
+            painter.setFont(ui_font(10, 12))
+            metrics = painter.fontMetrics()
+            badge = QRect(hover.right() - metrics.horizontalAdvance(label) - 18, hover.bottom() - 26,
+                          metrics.horizontalAdvance(label) + 14, 20)
+            painter.fillRect(badge, QColor("#202B3D"))
+            painter.setPen(Qt.white)
+            painter.drawText(badge, Qt.AlignCenter, label)
         if not self._selection.isEmpty():
             painter.save()
             painter.setClipRect(self._selection)
@@ -4014,6 +4065,9 @@ class CaptureOverlay(QWidget):
         area = screen.geometry().translated(-self.geometry().topLeft())
         painter.setFont(ui_font(11, 13))
         text = "拖动框选 · C 复制颜色 · X 切换 · Esc 取消"
+        if self._selection.isEmpty() and not self._hover_window.isEmpty() and not self._ocr_mode:
+            text = ("单击选中「%s」窗口 · 拖动自由框选 · Esc 取消" % self._hover_title
+                    if self._hover_title else "单击选中该窗口 · 拖动自由框选 · Esc 取消")
         if self._ocr_busy:
             text = "正在识别所选区域文字 · Esc 取消"
         elif self._ocr_mode:
@@ -4094,6 +4148,10 @@ class CaptureOverlay(QWidget):
                 self._drag = "move"
             else:
                 self._drag = "new"
+                self._click_window = self._window_at(point)
+                self._press_point = point
+                self._hover_window = QRect()
+                self._hover_title = ""
                 self._selection = QRect()
                 self.ocr_status.hide()
                 self._annotations.clear()
@@ -4130,7 +4188,19 @@ class CaptureOverlay(QWidget):
             cursors = {"nw": Qt.SizeFDiagCursor, "se": Qt.SizeFDiagCursor, "ne": Qt.SizeBDiagCursor,
                        "sw": Qt.SizeBDiagCursor, "n": Qt.SizeVerCursor, "s": Qt.SizeVerCursor,
                        "w": Qt.SizeHorCursor, "e": Qt.SizeHorCursor}
-            cursor = cursors.get(handle, Qt.SizeAllCursor if self._mode == "select" and self._selection.contains(point) else Qt.CrossCursor)
+            hover = self._window_at(point)
+            if hover != self._hover_window:
+                self._hover_window = hover
+                self._hover_title = self._title_for(hover)
+                self.update()
+            if handle:
+                cursor = cursors.get(handle, Qt.CrossCursor)
+            elif self._mode == "select" and self._selection.contains(point):
+                cursor = Qt.SizeAllCursor
+            elif not hover.isEmpty():
+                cursor = Qt.PointingHandCursor
+            else:
+                cursor = Qt.CrossCursor
             self.setCursor(cursor)
             return
         if self._drag == "new":
@@ -4179,7 +4249,24 @@ class CaptureOverlay(QWidget):
             self._annotations.append(self._current)
             self._current = None
             self._redo.clear()
+        if self._drag == "new" and not self._click_window.isEmpty():
+            # 几乎没拖动 = 单击：直接选中光标下的整个窗口
+            snap, self._click_window = QRect(self._click_window), QRect()
+            moved = (event.pos() - self._press_point).manhattanLength() if self._press_point else 999
+            self._press_point = None
+            if moved <= 3:
+                self._drag = None
+                self._selection = snap.intersected(self.rect())
+                self._set_mode("select")
+                if self._auto_copy:
+                    self._complete("copy")
+                else:
+                    self._position_toolbar()
+                    self.update()
+                return
         self._drag = None
+        self._press_point = None
+        self._click_window = QRect()
         if self._selection.width() < 2 or self._selection.height() < 2:
             self._selection = QRect()
             self.update()
@@ -5128,6 +5215,7 @@ class ScreenshotTool(QObject):
         self._auto_copy = False
         self._prev_pid = None
         self._prev_hwnd = None
+        self._prev_own = True
         self._quitting = False
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -5147,9 +5235,17 @@ class ScreenshotTool(QObject):
         if self._timer.isActive():
             return
         self._prev_pid = _mac_frontmost_pid()
+        # 前台就是本应用自己（比如从工具箱里点截图）时，收尾该把主窗口正常还原；
+        # 前台是别的应用时只把主窗口放回去、不抢焦点，也不顶到最前面。
+        self._prev_own = self._prev_pid is None
         if platform.system() == "Windows":
-            ctypes.windll.user32.GetForegroundWindow.restype = ctypes.c_void_p
-            self._prev_hwnd = ctypes.windll.user32.GetForegroundWindow()
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = ctypes.c_void_p
+            self._prev_hwnd = user32.GetForegroundWindow()
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            user32.GetWindowThreadProcessId(ctypes.c_void_p(self._prev_hwnd), ctypes.byref(pid))
+            self._prev_own = pid.value == os.getpid()
         self._auto_copy = auto_copy
         self._restore_windows = [self.main] if self.main.isVisible() else []
         for window in self._restore_windows:
@@ -5176,6 +5272,7 @@ class ScreenshotTool(QObject):
 
     def _restore(self):
         windows, self._restore_windows = self._restore_windows, []
+        quiet_until = time.monotonic() + 1.2
         if not self._quitting:
             for window in windows:
                 nonactivating = window.testAttribute(Qt.WA_ShowWithoutActivating)
@@ -5188,8 +5285,15 @@ class ScreenshotTool(QObject):
                 user32 = ctypes.windll.user32
                 user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
                 user32.SetForegroundWindow(self._prev_hwnd)
+            if windows and not self._prev_own:
+                # 用户原来在别的应用里干活：主窗口只放回原位，压到其它窗口后面，
+                # 并在接下来的一小段时间里不许「应用激活」把主窗口抬上来
+                for window in windows:
+                    window_show_without_activating(window, keep_back=True)
+                setattr(self.main, "_raise_quiet_until", quiet_until)
         self._prev_pid = None
         self._prev_hwnd = None
+        self._prev_own = True
 
     def _recognize_text(self, image):
         worker = ScreenshotOcrWorker(image, self)
@@ -15378,6 +15482,20 @@ class ToolboxWindow(QMainWindow):
                     QDesktopServices.openUrl(QUrl(
                         "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"))
                 return
+        # 记下此刻前台是谁：截完图如果用户原本在别的应用里干活，
+        # 主窗口就只放回原位，不抢焦点、不顶到最前
+        self._long_prev_pid = _mac_frontmost_pid()
+        self._long_prev_own = self._long_prev_pid is None
+        self._long_prev_hwnd = None
+        if platform.system() == "Windows":
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = ctypes.c_void_p
+            self._long_prev_hwnd = user32.GetForegroundWindow()
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            user32.GetWindowThreadProcessId(ctypes.c_void_p(self._long_prev_hwnd),
+                                            ctypes.byref(pid))
+            self._long_prev_own = pid.value == os.getpid()
         self._long_restore = self.isVisible()
         if self._long_restore:
             self.hide()
@@ -15449,9 +15567,28 @@ class ToolboxWindow(QMainWindow):
 
     def _restore_after_long_shot(self):
         self._long_overlay = None
-        if self._long_restore:
-            self._long_restore = False
-            self.show()
+        if not self._long_restore:
+            return
+        self._long_restore = False
+        keep_back = not getattr(self, "_long_prev_own", True)
+        nonactivating = self.testAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.show()
+        self.setAttribute(Qt.WA_ShowWithoutActivating, nonactivating)
+        prev_pid = getattr(self, "_long_prev_pid", None)
+        prev_hwnd = getattr(self, "_long_prev_hwnd", None)
+        if prev_pid:
+            _mac_reactivate(prev_pid)
+        if prev_hwnd:
+            user32 = ctypes.windll.user32
+            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            user32.SetForegroundWindow(prev_hwnd)
+        if keep_back:
+            window_show_without_activating(self, keep_back=True)
+            self._raise_quiet_until = time.monotonic() + 1.2
+        self._long_prev_pid = None
+        self._long_prev_hwnd = None
+        self._long_prev_own = True
 
     def refresh_stats(self):
         cpu_pct, mem_pct, used_gb, total_gb = get_system_stats()
@@ -15701,6 +15838,9 @@ class ToolboxWindow(QMainWindow):
         if self.isMinimized() or not self.isVisible():
             self.show_from_tray()
             return
+        if time.monotonic() < getattr(self, "_raise_quiet_until", 0.0):
+            # 刚截完图：截图收尾自己已经决定主窗口该不该露脸，这里别抢着抬
+            return
         if sys.platform == "darwin":
             # 选完文件、上传收尾时系统会触发一次「应用激活」，此刻前台可能正是
             # 对象存储这类自己的窗口：等事件队列走完再看，别把主窗口硬抢上来。
@@ -15736,6 +15876,8 @@ class ToolboxWindow(QMainWindow):
     def _raise_if_nothing_else_active(self):
         """应用被激活时，只有自己没有别的窗口在前台，才把主窗口抬起来。"""
         if self._screen_overlay_active():
+            return
+        if time.monotonic() < getattr(self, "_raise_quiet_until", 0.0):
             return
         try:
             active = QApplication.activeWindow()

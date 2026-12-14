@@ -6,6 +6,7 @@ import os
 import platform
 import subprocess
 
+from PyQt5.QtCore import QPoint, QPointF, QRect
 from PyQt5.QtWidgets import QApplication
 
 # Windows 资源管理器“显示/隐藏”开关所在的注册表子键（HKCU 下）
@@ -275,3 +276,316 @@ def visibility_write(row, on):
         _macos_restart_finder()
         return "已写入 defaults，访达已重启。"
     raise RuntimeError("当前系统没有对应的开关。")
+
+
+# ---- 截图用的窗口探测 ------------------------------------------------------
+# 鼠标悬停时高亮光标下的顶层窗口、单击直接选中，省得每次都手划一次框。
+# 坐标系统一为 Qt 的全局逻辑坐标：Windows 拿到的物理像素按各显示器缩放折算，
+# macOS 的 CGWindowBounds 本身就是点坐标。
+
+MIN_WINDOW_SIDE = 40          # 小于这个尺寸的多是工具条 / 输入法条这类噪声
+# Windows 桌面本体与任务栏不属于「可以截的窗口」
+_WIN_SKIP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+def window_rects():
+    """当前屏幕上可见的顶层窗口 [(QRect 全局逻辑坐标, 标题)]，本进程自己的窗口已剔除。
+
+    取不到时返回空列表：调用方按「没有窗口高亮」退化处理，不影响原有框选。
+    """
+    try:
+        system = platform.system()
+        if system == "Windows":
+            return _win_window_rects()
+        if system == "Darwin":
+            return _mac_window_rects()
+    except Exception:
+        # 探测窗口只是增强项，任何原生调用失败都不该把截图流程带崩
+        return []
+    return []
+
+
+def window_rects_in(desktop_geometry):
+    """转成覆盖层内部坐标并裁到覆盖层范围内。"""
+    result = []
+    for rect, title in window_rects():
+        local = rect.translated(-desktop_geometry.topLeft())
+        local = local.intersected(QRect(0, 0, desktop_geometry.width(), desktop_geometry.height()))
+        if local.width() > 0 and local.height() > 0:
+            result.append((local, title))
+    return result
+
+
+def window_at(points, point):
+    """在若干窗口矩形里挑出光标所在的那一个：取面积最小的（最靠上的子窗口）。"""
+    hit = None
+    for rect, _title in points:
+        if not rect.contains(point):
+            continue
+        if hit is None or rect.width() * rect.height() < hit.width() * hit.height():
+            hit = rect
+    return QRect(hit) if hit is not None else QRect()
+
+
+def _mac_window_rects():
+    import ctypes
+    import ctypes.util
+    cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
+    cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
+    void_p, c_long, c_uint32, c_double = (ctypes.c_void_p, ctypes.c_long,
+                                          ctypes.c_uint32, ctypes.c_double)
+
+    cf.CFStringCreateWithCString.restype = void_p
+    cf.CFStringCreateWithCString.argtypes = [void_p, ctypes.c_char_p, c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFStringGetCString.argtypes = [void_p, ctypes.c_char_p, c_long, c_uint32]
+    cf.CFArrayGetCount.restype = c_long
+    cf.CFArrayGetCount.argtypes = [void_p]
+    cf.CFArrayGetValueAtIndex.restype = void_p
+    cf.CFArrayGetValueAtIndex.argtypes = [void_p, c_long]
+    cf.CFDictionaryGetValue.restype = void_p
+    cf.CFDictionaryGetValue.argtypes = [void_p, void_p]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [void_p, ctypes.c_int, void_p]
+    cf.CFRelease.argtypes = [void_p]
+    cg.CGWindowListCopyWindowInfo.restype = void_p
+    cg.CGWindowListCopyWindowInfo.argtypes = [c_uint32, c_uint32]
+
+    _utf8 = 0x08000100
+    _kCFNumberDouble = 13
+
+    def key(name):
+        return cf.CFStringCreateWithCString(None, name.encode(), _utf8)
+
+    keys = {name: key(name) for name in ("kCGWindowLayer", "kCGWindowBounds", "kCGWindowOwnerPID",
+                                        "kCGWindowAlpha", "kCGWindowOwnerName",
+                                        "X", "Y", "Width", "Height")}
+
+    def number(container, name, default=0.0):
+        ref = cf.CFDictionaryGetValue(container, keys[name])
+        if not ref:
+            return default
+        out = c_double()
+        if not cf.CFNumberGetValue(ref, _kCFNumberDouble, ctypes.byref(out)):
+            return default
+        return out.value
+
+    def text(container, name):
+        ref = cf.CFDictionaryGetValue(container, keys[name])
+        if not ref:
+            return ""
+        buffer = ctypes.create_string_buffer(256)
+        if not cf.CFStringGetCString(ref, buffer, len(buffer), _utf8):
+            return ""
+        return buffer.value.decode("utf-8", "replace")
+
+    # kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
+    array = cg.CGWindowListCopyWindowInfo((1 << 0) | (1 << 4), 0)
+    if not array:
+        return []
+    pid = os.getpid()
+    result = []
+    try:
+        for index in range(cf.CFArrayGetCount(array)):
+            info = cf.CFArrayGetValueAtIndex(array, index)
+            if not info:
+                continue
+            if number(info, "kCGWindowLayer") != 0:       # 菜单栏 / Dock / 输入法浮层
+                continue
+            if int(number(info, "kCGWindowOwnerPID")) == pid:
+                continue
+            if number(info, "kCGWindowAlpha") <= 0:
+                continue
+            bounds = cf.CFDictionaryGetValue(info, keys["kCGWindowBounds"])
+            if not bounds:
+                continue
+            rect = QRect(int(round(number(bounds, "X"))), int(round(number(bounds, "Y"))),
+                         int(round(number(bounds, "Width"))), int(round(number(bounds, "Height"))))
+            if rect.width() < MIN_WINDOW_SIDE or rect.height() < MIN_WINDOW_SIDE:
+                continue
+            result.append((rect, text(info, "kCGWindowOwnerName")))
+    finally:
+        cf.CFRelease(array)
+        for ref in keys.values():
+            if ref:
+                cf.CFRelease(ref)
+    return result
+
+
+def _win_monitors():
+    """[(物理坐标 QRect, 设备名)]，设备名与 QScreen.name() 一致（形如 \\\\.\\DISPLAY1）。"""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                    ("szDevice", wintypes.WCHAR * 32)]
+
+    proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    monitors = []
+
+    def callback(hmonitor, _hdc, _rect, _data):
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            r = info.rcMonitor
+            monitors.append((QRect(r.left, r.top, r.right - r.left, r.bottom - r.top),
+                             str(info.szDevice)))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, proc_type(callback), 0)
+    return monitors
+
+
+def _win_to_logical(rect, monitors):
+    """物理像素窗口矩形 → Qt 逻辑坐标：按所在显示器各自的缩放折算。"""
+    screens = list(QApplication.screens())
+    by_name = {}
+    for screen in screens:
+        try:
+            by_name[screen.name()] = screen
+        except Exception:
+            continue
+    mapped = []
+    for phys, name in monitors:
+        screen = by_name.get(name)
+        if screen is not None:
+            mapped.append((phys, screen))
+    if not mapped:
+        mapped = [(monitors[0][0], screens[0])] if monitors and screens else []
+    if not mapped:
+        return rect
+
+    center = QPoint(rect.center().x(), rect.center().y())
+    chosen = None
+    for phys, screen in mapped:
+        if phys.contains(center):
+            chosen = (phys, screen)
+            break
+    if chosen is None:
+        # 找不到这台显示器对应的 QScreen（显示器名对不上）：宁可不标，也别给错坐标
+        return None
+    phys, screen = chosen
+    dpr = screen.devicePixelRatio() or 1.0
+    origin = screen.geometry().topLeft()
+    top_left = QPointF(origin.x() + (rect.left() - phys.x()) / dpr,
+                       origin.y() + (rect.top() - phys.y()) / dpr)
+    return QRect(int(round(top_left.x())), int(round(top_left.y())),
+                 int(round(rect.width() / dpr)), int(round(rect.height() / dpr)))
+
+
+def _win_window_rects():
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+    dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                             ctypes.c_void_p, wintypes.DWORD]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+    monitors = _win_monitors()
+    pid = os.getpid()
+    result = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def title_of(hwnd):
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        return buffer.value
+
+    def class_of(hwnd):
+        buffer = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, buffer, 256)
+        return buffer.value
+
+    def callback(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            ex_style = user32.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF
+            if ex_style & 0x00000080:                     # WS_EX_TOOLWINDOW
+                return True
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid:
+                return True
+            if class_of(hwnd) in _WIN_SKIP_CLASSES:
+                return True
+            cloaked = ctypes.c_int(0)
+            if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked),
+                                            ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                return True                            # UWP 影子窗口
+            rect = wintypes.RECT()
+            ok = dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0
+            if not ok and not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            if rect.right - rect.left < MIN_WINDOW_SIDE or rect.bottom - rect.top < MIN_WINDOW_SIDE:
+                return True
+            logical = _win_to_logical(rect, monitors)
+            if logical is not None:
+                result.append((logical, title_of(hwnd)))
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(ctypes.cast(enum_proc(callback), ctypes.c_void_p), 0)
+    return result
+
+
+def window_show_without_activating(widget, keep_back=False):
+    """显示一个已隐藏的窗口，但不把本应用顶到前台。
+
+    Qt 的 show() 在 Windows 上会顺手把窗口抬到 z 序最前；截图收尾时若用户正在别的
+    应用里干活，主窗口就会「弹出来」。keep_back=True 时额外把它压到其它窗口之后。
+    """
+    system = platform.system()
+    if system == "Windows":
+        import ctypes
+        from ctypes import wintypes
+        try:
+            user32 = ctypes.windll.user32
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                             ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                             wintypes.UINT]
+            hwnd = wintypes.HWND(int(widget.winId()))
+            user32.ShowWindow(hwnd, 4)                 # SW_SHOWNOACTIVATE
+            if keep_back:
+                # HWND_BOTTOM + 不移动/不改尺寸/不激活：留在最底下，不挡别人的窗口
+                user32.SetWindowPos(hwnd, wintypes.HWND(1), 0, 0, 0, 0,
+                                    0x0001 | 0x0002 | 0x0010)
+        except Exception:
+            pass
+        return
+    if system == "Darwin" and keep_back:
+        try:
+            objc = _mac_objc_runtime()
+            import ctypes
+            send = objc.objc_msgSend
+            send.restype = ctypes.c_void_p
+            send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            view = ctypes.c_void_p(int(widget.winId()))
+            window = send(view, objc.sel_registerName(b"window"))
+            if window:
+                send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                send(window, objc.sel_registerName(b"orderBack:"), None)
+        except Exception:
+            pass

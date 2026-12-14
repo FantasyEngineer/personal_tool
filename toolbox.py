@@ -15081,9 +15081,22 @@ class ToolboxWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"系统工具箱 v{APP_VERSION}")
         screen = QApplication.primaryScreen().availableGeometry()
-        w, h = 700, int(screen.height() * 0.68)
+        # 默认宽度按「三个按钮刚好一行」算：3 列按钮 + 2 个间距 + 卡片内边距 14*2
+        # + 卡片边框 2 + 窗口左右边距 18*2 + 竖向滚动条 8
+        w = (3 * LAUNCHER_BTN_W + 2 * LAUNCHER_GRID_SPACING
+             + 14 * 2 + 2 + 18 * 2 + 8)
+        h = int(screen.height() * 0.68)
+        self._default_w, self._default_h = w, h
+        self._default_size_applied = False
         self.setGeometry(screen.x() + (screen.width() - w) // 2,
                          screen.y() + (screen.height() - h) // 2, w, h)
+        # 允许缩到很窄（侧边贴着用）；内容按宽度自适应，见 _adapt_narrow_layout
+        self.setMinimumSize(100, 180)
+        self._launcher_btn_w = LAUNCHER_BTN_W
+        self._cpu_text = None
+        self._mem_text_full = None
+        self._mem_text_short = None
+        self._narrow_adapting = False
         self.setStyleSheet("QMainWindow { background: #F6F8FC; }")
         self.ip, self.mac, self.adapter = get_effective_ip()
         self.popup = None
@@ -15135,11 +15148,15 @@ class ToolboxWindow(QMainWindow):
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(18, 14, 18, 10)
         main_layout.setSpacing(10)
+        self._main_layout = main_layout
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("搜索工具、功能或拼音 · 唯一结果按 Enter 打开")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setFixedHeight(40)
+        # 允许压到很窄：窄窗时搜索框跟着缩短，文字被裁掉也不顶住窗口
+        self.search_input.setMinimumWidth(0)
+        self.search_input.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.search_input.setStyleSheet("""
             QLineEdit { background: #FFFFFF; color: #263449; font-size: 13px;
                 border: 1px solid #DAE2ED; border-radius: 8px; padding: 0 12px; }
@@ -15189,33 +15206,12 @@ class ToolboxWindow(QMainWindow):
             history_header.addWidget(btn)
             self.history_tabs[mode] = btn
         history_header.addStretch()
-        self.history_more = QPushButton("全部")
-        self.history_more.setFixedHeight(22)
-        self.history_more.setCursor(Qt.PointingHandCursor)
-        self.history_more.setStyleSheet("""
-            QPushButton { color: #69788F; border: none; background: transparent;
-                padding: 0 16px 0 6px; font-size: 11px; }
-            QPushButton:hover { color: #1A73E8; }
-            QPushButton:disabled { color: #AAB4C1; }
-        """)
-        self.history_menu = QMenu(self.history_more)
-        self.history_menu.setStyleSheet("""
-            QMenu { background: #FFFFFF; color: #33435A; border: 1px solid #DAE2ED;
-                padding: 4px; font-size: 12px; }
-            QMenu::item { padding: 7px 28px 7px 14px; }
-            QMenu::item:selected { background: #EDF3FC; color: #1A73E8; }
-            QMenu::separator { height: 1px; background: #E4EAF2; margin: 4px 6px; }
-        """)
-        self.history_menu.aboutToShow.connect(self._populate_history_menu)
-        self.history_more.setMenu(self.history_menu)
-        history_header.addWidget(self.history_more)
         history_layout.addLayout(history_header)
 
         # 胶囊手动排布：按文字宽度从左往右铺，超出就换行，面板高度跟着行数走
         self.history_flow = QWidget()
         self.history_flow.setFixedHeight(28)
         history_layout.addWidget(self.history_flow)
-        history_layout.addStretch()
         self.history_widget.installEventFilter(self)
         self._history_layout_timer = QTimer(self)
         self._history_layout_timer.setSingleShot(True)
@@ -15379,8 +15375,9 @@ class ToolboxWindow(QMainWindow):
         bottom_bar.setObjectName("launcherFooter")
         bottom_bar.setStyleSheet("QFrame#launcherFooter { border-top: 1px solid #E1E7F0; }")
         bottom_layout = QHBoxLayout(bottom_bar)
-        bottom_layout.setContentsMargins(0, 10, 0, 0)
-        bottom_layout.setSpacing(12)
+        # 负边距把底栏文字往窗口边缘再推 6px（主体布局左右各 18）
+        bottom_layout.setContentsMargins(-6, 10, -6, 0)
+        bottom_layout.setSpacing(10)
 
         self.cpu_label = QLabel("CPU: --")
         self.cpu_label.setFont(ui_font(10, 11))
@@ -15400,6 +15397,7 @@ class ToolboxWindow(QMainWindow):
         bottom_layout.addStretch()
 
         info_label = QLabel(f"IP: {self.ip}")
+        self.info_label = info_label
         info_label.setFont(ui_font(10, 11))
         info_label.setStyleSheet("color: #69788F;")
         info_label.setCursor(QCursor(Qt.PointingHandCursor))
@@ -15408,13 +15406,17 @@ class ToolboxWindow(QMainWindow):
         bottom_layout.addWidget(info_label)
 
         settings_btn = QPushButton("设置")
+        self.settings_btn = settings_btn
         settings_btn.setFont(ui_font(10, 12))
-        settings_btn.setFixedSize(56, 30)
+        # 无边框后不再留按钮外框的宽度，按文字宽度 + 小内边距
+        self._settings_btn_w = settings_btn.fontMetrics().horizontalAdvance("设置") + 8
+        settings_btn.setFixedSize(self._settings_btn_w, 30)
         settings_btn.setCursor(QCursor(Qt.PointingHandCursor))
         settings_btn.setToolTip("快捷键 / 开机自启 / 首页排序 / 缓存目录 / 源码仓库 / 检查更新")
         settings_btn.setStyleSheet("""
-            QPushButton { color: #53657E; background: #FFFFFF; border: 1px solid #DAE2ED; border-radius: 6px; }
-            QPushButton:hover { color: #1A73E8; background: #EDF4FF; border-color: #AAC8F4; }
+            QPushButton { color: #1A73E8; background: transparent; border: none; padding: 0; }
+            QPushButton:hover { color: #1666CE; }
+            QPushButton:pressed { color: #0F4FA8; }
         """)
         settings_btn.clicked.connect(self.show_settings)
         bottom_layout.addWidget(settings_btn)
@@ -15425,12 +15427,14 @@ class ToolboxWindow(QMainWindow):
         QApplication.instance().aboutToQuit.connect(self._stop_update_check)
         self.update_btn = QPushButton("检查更新")
         self.update_btn.setFont(ui_font(10, 12))
-        self.update_btn.setFixedSize(76, 30)
+        self._update_btn_w = self.update_btn.fontMetrics().horizontalAdvance("检查更新") + 8
+        self.update_btn.setFixedSize(self._update_btn_w, 30)
         self.update_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.update_btn.setToolTip("检查是否有新版本")
         self.update_btn.setStyleSheet("""
-            QPushButton { color: #53657E; background: #FFFFFF; border: 1px solid #DAE2ED; border-radius: 6px; }
-            QPushButton:hover { color: #1A73E8; background: #EDF4FF; border-color: #AAC8F4; }
+            QPushButton { color: #1A73E8; background: transparent; border: none; padding: 0; }
+            QPushButton:hover { color: #1666CE; }
+            QPushButton:pressed { color: #0F4FA8; }
         """)
         self.update_btn.clicked.connect(self.check_for_updates)
         bottom_layout.addWidget(self.update_btn)
@@ -15621,10 +15625,20 @@ class ToolboxWindow(QMainWindow):
 
     def refresh_stats(self):
         cpu_pct, mem_pct, used_gb, total_gb = get_system_stats()
-        if cpu_pct is not None:
-            self.cpu_label.setText(f"CPU: {cpu_pct:.0f}%")
-        if mem_pct is not None:
-            self.mem_label.setText(f"内存: {used_gb:.1f}G / {total_gb:.0f}G ({mem_pct:.0f}%)")
+        self._cpu_text = f"CPU: {cpu_pct:.0f}%" if cpu_pct is not None else None
+        self._mem_text_full = (f"内存: {used_gb:.1f}G / {total_gb:.0f}G ({mem_pct:.0f}%)"
+                               if mem_pct is not None else None)
+        self._mem_text_short = f"内存 {mem_pct:.0f}%" if mem_pct is not None else None
+        self._apply_stats_text()
+
+    def _apply_stats_text(self):
+        """宽度不够时把内存那一串压缩成百分比，别被裁掉半截。"""
+        if self._cpu_text:
+            self.cpu_label.setText(self._cpu_text)
+        narrow = self.width() < 440
+        text = self._mem_text_short if narrow else self._mem_text_full
+        if text:
+            self.mem_label.setText(text)
 
     def show_system_info(self):
         """点击左下角的 CPU / 内存：看这台电脑的硬件与系统详情。"""
@@ -15658,6 +15672,7 @@ class ToolboxWindow(QMainWindow):
         section_buttons = []  # 记录这个分类包含哪些按钮
         for btn_text in buttons:
             btn = QPushButton(btn_text)
+            btn.setProperty("fullText", btn_text)
             btn.setFixedSize(LAUNCHER_BTN_W, LAUNCHER_BTN_H)
             btn.setCursor(QCursor(Qt.PointingHandCursor))
             tip = TOOL_TIPS.get(btn_text)
@@ -16333,11 +16348,74 @@ class ToolboxWindow(QMainWindow):
             self.search_input.setFocus()
             self.search_input.selectAll()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 系统偶尔会按布局提示把窗口撑大，首次显示后再压回默认宽度（刚好三列）
+        if not self._default_size_applied:
+            self._default_size_applied = True
+            self.resize(self._default_w, self._default_h)
+
+    def minimumSizeHint(self):
+        # 窗口管理器（尤其 macOS）拿最小尺寸提示来限制拖拽下限；布局本身要 562 宽，
+        # 这里只报显式的最小尺寸，内容按 _adapt_narrow_layout 自适应
+        return QSize(100, 180)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # 宽度变了就把胶囊重新铺一遍：宽了多放几个，窄了少放几个
         if getattr(self, "_history_layout_timer", None) is not None:
             self._history_layout_timer.start()
+        self._adapt_narrow_layout()
+
+    def _adapt_narrow_layout(self):
+        """窗口很窄时逐级收掉次要元素，保证能一路缩到 100px 宽。"""
+        if getattr(self, "_narrow_adapting", False):
+            return
+        if not hasattr(self, "all_buttons"):
+            return
+        self._narrow_adapting = True
+        try:
+            width = self.width()
+            # 极窄时把外边距和卡片内边距一起收掉，把宽度尽量让给按钮
+            tight = width < 200
+            margins = (6, 8, 6, 6) if tight else (18, 14, 18, 10)
+            if self._main_layout.contentsMargins().left() != margins[0]:
+                self._main_layout.setContentsMargins(*margins)
+            card_margins = (8, 10, 8, 12) if tight else (14, 12, 14, 14)
+            for section, _title, _names, _layout in self.sections:
+                lay = section.layout()
+                if lay is not None and lay.contentsMargins().left() != card_margins[0]:
+                    lay.setContentsMargins(*card_margins)
+
+            # 窗口左右边距 18*2 + 卡片内边距 14*2 + 卡片边框，剩下的是按钮可用宽度
+            available = width - margins[0] - margins[2] - card_margins[0] - card_margins[2] - 2
+            target = max(40, min(LAUNCHER_BTN_W, available))
+            if target != self._launcher_btn_w:
+                self._launcher_btn_w = target
+                for btn in self.all_buttons.values():
+                    btn.setFixedSize(target, LAUNCHER_BTN_H)
+            # 按钮窄到放不下全名时改成省略号，别让文字硬裁一半
+            elide = target < LAUNCHER_BTN_W
+            for btn in self.all_buttons.values():
+                full = btn.property("fullText") or btn.text()
+                text = btn.fontMetrics().elidedText(full, Qt.ElideRight, target - 14) if elide else full
+                if btn.text() != text:
+                    btn.setText(text)
+
+            # 底部栏放不下就按重要性依次收：IP / 检查更新 -> CPU、内存
+            for label in (self.cpu_label, self.mem_label):
+                label.setVisible(width >= 300)
+            self._apply_stats_text()
+            self.info_label.setVisible(width >= 430)
+            # CPU + 内存 + 设置 + 检查更新 一起放得下（约 285px），到 300 就保留它
+            self.update_btn.setVisible(width >= 300)
+            self.settings_btn.setFixedWidth(
+                min(getattr(self, "_settings_btn_w", 56), max(30, width - margins[0] - margins[2])))
+
+            # 历史面板的表头（两个 tab + 全部）比 220 还宽，再窄就把它收起来
+            self.history_widget.setVisible(width >= 220)
+        finally:
+            self._narrow_adapting = False
 
     def _refresh_history_display(self):
         if self._history_refreshing:
@@ -16349,8 +16427,6 @@ class ToolboxWindow(QMainWindow):
                 child.deleteLater()
             mode = self.history_mode
             items = self._history_items(mode)
-            self.history_more.setText("全部 (%d)" % len(items) if items else "全部")
-            self.history_more.setEnabled(bool(items))
             margins = self.history_widget.layout().contentsMargins()
             available = max(0, self.history_widget.contentsRect().width()
                             - margins.left() - margins.right())
@@ -16375,9 +16451,10 @@ class ToolboxWindow(QMainWindow):
                     width = natural if available <= 0 else min(natural, available)
                     width = max(40, width)
                     if x > 0 and x + width > available:
-                        x = 0
-                        y += chip_h + row_gap
-                        rows += 1
+                        # 默认只铺一行，剩下的交给右上角「全部」下拉
+                        btn.hide()
+                        btn.deleteLater()
+                        break
                     btn.setText(value.replace("&", "&&"))
                     btn.setFixedSize(width, chip_h)
                     btn.move(x, y)
@@ -16405,31 +16482,14 @@ class ToolboxWindow(QMainWindow):
         finally:
             self._history_refreshing = False
 
-    def _populate_history_menu(self):
-        self.history_menu.clear()
-        self.history_menu.setToolTipsVisible(True)
-        mode = self.history_mode
-        items = self._history_items(mode)
-        title = "最近使用" if mode == "recent" else "搜索记录"
-        self.history_menu.addAction(title + " · 最近优先").setEnabled(False)
-        for value in items:
-            label = self.history_more.fontMetrics().elidedText(value, Qt.ElideRight, 320).replace("&", "&&")
-            action = self.history_menu.addAction(label)
-            action.setToolTip(value)
-            action.setData(value)
-            action.triggered.connect(lambda _checked, m=mode, v=value: self._use_history_entry(m, v))
-        self.history_menu.addSeparator()
-        remove_menu = self.history_menu.addMenu("移除单条记录")
-        for value in items:
-            label = self.history_more.fontMetrics().elidedText(value, Qt.ElideRight, 320).replace("&", "&&")
-            action = remove_menu.addAction(label)
-            action.setToolTip(value)
-            action.triggered.connect(lambda _checked, m=mode, v=value: self._remove_history_entry(m, v))
-        self.history_menu.addAction("清空" + title).triggered.connect(lambda _checked: self._clear_history(mode))
-
     def _show_history_context(self, mode, value, position):
         menu = QMenu(self)
-        menu.setStyleSheet(self.history_menu.styleSheet())
+        menu.setStyleSheet("""
+            QMenu { background: #FFFFFF; color: #33435A; border: 1px solid #DAE2ED;
+                padding: 4px; font-size: 12px; }
+            QMenu::item { padding: 7px 28px 7px 14px; }
+            QMenu::item:selected { background: #EDF3FC; color: #1A73E8; }
+        """)
         menu.addAction("从记录中移除").triggered.connect(lambda _checked: self._remove_history_entry(mode, value))
         menu.exec_(position)
         menu.deleteLater()

@@ -46,7 +46,7 @@ from toolbox_app.bootstrap import preload_windows_runtime
 # 否则之后再导入 onnxruntime（本地 OCR）会直接崩溃。必须赶在 PyQt5 之前执行。
 preload_windows_runtime()
 
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QStyleOptionViewItem,
                               QHBoxLayout, QLabel, QPushButton, QFrame,
                               QScrollArea, QMessageBox, QLineEdit,
                               QGraphicsDropShadowEffect, QTextEdit, QSplitter,
@@ -63,6 +63,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                               QTableWidget, QTableWidgetItem)
 from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QThread, QObject, pyqtSignal, QTimer, QUrl, QLockFile, QDate, QDateTime, QTime, QAbstractNativeEventFilter, QEvent, QSize, QStandardPaths, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import (QFont, QCursor, QTextCursor, QColor, QPen, QPixmap, QPainter, QIcon,
+                         QTextLayout, QTextOption,
                          QImage, QLinearGradient, QRadialGradient, QBrush, QDesktopServices, QPalette,
                          QKeySequence, QPainterPath, QPolygonF, QFontMetrics)
 
@@ -368,6 +369,88 @@ class BlankClickTabBar(QTabBar):
         super().mouseReleaseEvent(event)
 
 
+class _WrapItemDelegate(QStyledItemDelegate):
+    """值太长时按列宽换行（长串如 URL / base64 也能在任意位置断行），不再省略号截断。"""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self._view = view
+
+    @staticmethod
+    def _col_width(view, option, index):
+        width = view.columnWidth(index.column()) if view is not None else option.rect.width()
+        return max(80, width - 14)
+
+    def _make_layout(self, text, font, width):
+        layout = QTextLayout(text, font)
+        wrap = QTextOption()
+        wrap.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(wrap)
+        layout.beginLayout()
+        y = 0.0
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            line.setPosition(QPointF(0.0, y))
+            y += line.height()
+        layout.endLayout()
+        return layout, y
+
+    def _depth(self, index):
+        depth = 0
+        parent = index.parent()
+        while parent.isValid():
+            depth += 1
+            parent = parent.parent()
+        return depth
+
+    def sizeHint(self, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text or ""
+        if not text:
+            return QSize(60, 22)
+        view = self._view or opt.widget
+        indent = view.indentation() if view is not None else 16
+        # 与绘制时一致：扣掉层级缩进，避免算出来的行数比实际少、末行被裁
+        width = max(60, self._col_width(view, option, index) - indent * self._depth(index))
+        _, height = self._make_layout(text, opt.font, width)
+        fm = QFontMetrics(opt.font)
+        return QSize(max(60, fm.horizontalAdvance(text[:20]) + 24), int(height) + 9)
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text or ""
+        opt.text = ""
+        style = (opt.widget.style() if opt.widget is not None else QApplication.style())
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        if not text:
+            return
+        rect = style.subElementRect(QStyle.SE_ItemViewItemText, opt, opt.widget)
+        rect = rect.adjusted(3, 2, -3, -2)
+        if rect.width() <= 8:
+            return
+        layout, _ = self._make_layout(text, opt.font, rect.width())
+        painter.save()
+        painter.setClipRect(rect)
+        if opt.state & QStyle.State_Selected:
+            color = opt.palette.color(QPalette.HighlightedText)
+        else:
+            brush = index.data(Qt.ForegroundRole)
+            if isinstance(brush, QBrush):
+                color = brush.color()
+            elif isinstance(brush, QColor):
+                color = brush
+            else:
+                color = opt.palette.color(QPalette.Text)
+        painter.setPen(QPen(color))
+        layout.draw(painter, QPointF(rect.left(), rect.top()))
+        painter.restore()
+
+
 class JsonFormatterWindow(QMainWindow):
     """JSON 处理：底部一行是多个标签，每个标签各存一份输入和结果，互不干扰。"""
 
@@ -581,7 +664,16 @@ class JsonFormatterWindow(QMainWindow):
 
         tree = QTreeWidget()
         tree.setHeaderLabels(["字段", "值"])
-        tree.setColumnWidth(0, 220)
+        tree.setColumnWidth(0, 200)
+        tree.setIndentation(14)
+        tree.setWordWrap(True)
+        tree.setTextElideMode(Qt.ElideNone)
+        tree.setUniformRowHeights(False)
+        tree.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        tree.setItemDelegate(_WrapItemDelegate(tree))
+        header = tree.header()
+        header.setSectionResizeMode(0, QHeaderView.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
         tree.setAlternatingRowColors(True)
         tree.setAnimated(True)
         tree.setStyleSheet("""
@@ -592,7 +684,6 @@ class JsonFormatterWindow(QMainWindow):
                 font-family: "Menlo", "Consolas", "PingFang SC", monospace;
                 font-size: 13px;
             }
-            QTreeWidget::item { height: 22px; }
         """)
         tree.setContextMenuPolicy(Qt.CustomContextMenu)
         tree.customContextMenuRequested.connect(
@@ -795,6 +886,28 @@ class JsonFormatterWindow(QMainWindow):
         self._add_children(root, data)
         root.setExpanded(True)
 
+    def _fit_key_column(self, tree):
+        """字段列按最深的 key 自适应：层级越深、key 越长，列越宽，避免 key 被挤成竖排。"""
+        metrics = QFontMetrics(tree.font())
+        indent = tree.indentation()
+        widest = 0
+        stack = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            depth = 0
+            parent = item.parent()
+            while parent is not None:
+                depth += 1
+                parent = parent.parent()
+            need = indent * depth + metrics.horizontalAdvance(item.text(0)) + 32
+            if need > widest:
+                widest = need
+            stack.extend(item.child(i) for i in range(item.childCount()))
+        viewport = tree.viewport().width()
+        avail = viewport if viewport > 80 else 520
+        # 先把宽度让给字段列，只给值列留 150px（值列本来就会换行）；实在放不下才折行
+        tree.setColumnWidth(0, int(max(180, min(widest, avail - 150))))
+
     def _preview_title(self, data):
         if isinstance(data, dict):
             keys = list(data.keys())
@@ -827,6 +940,7 @@ class JsonFormatterWindow(QMainWindow):
             return
         page["formatted"] = json.dumps(parsed, indent=2, ensure_ascii=False)
         self._fill_tree(page["tree"], parsed)
+        self._fit_key_column(page["tree"])
         page["stack"].setCurrentIndex(0)
         page["tree"].expandToDepth(1)
         index = self.tabs.currentIndex()
@@ -11992,8 +12106,7 @@ TOOL_TIPS = {
     "正则测试": "功能：常用正则预设 · 实时匹配与高亮",
     "生成器": "页签：二维码 / 条形码 / UUID / 随机数",
     "颜色转换": "功能：颜色选择器 · HEX / RGB / RGBA / HSL / HSV / CMYK 互转",
-    "取色器": "功能：屏幕取色 · 全屏放大镜 · C 复制并退出 · X 切换 HEX/RGB · 左键/ESC 退出",
-    "截图贴图": "功能：区域截屏 · 识别文字 · 识别后框内拖选即复制 · 像素放大镜 · HEX / RGB 取色 · 复制颜色 · 调整选区 · 矩形 / 箭头 / 画笔 / 文字标注 · 截图自动复制 · 剪贴板贴图 · 桌面置顶 · 缩放 / 透明度 · 隐藏显示全部贴图",
+    "截图": "功能：区域截屏 · 识别文字 · 识别后框内拖选即复制 · 像素放大镜 · HEX / RGB 取色 · 复制颜色 · 调整选区 · 矩形 / 箭头 / 画笔 / 文字标注 · 截图自动复制 · 剪贴板贴图 · 桌面置顶 · 缩放 / 透明度 · 隐藏显示全部贴图",
     "长截图": "功能：框选区域后自动滚动逐帧抓拍并拼成长图 · 可暂停自动滚动自己滚，空格抓拍 · 回车完成 · Esc 取消 · 结果可复制或保存 PNG",
     "文本工具": "页签：处理与统计（排序 · 去重 · uniq -c · 命名风格 · 合并拆分 · SQL IN · 选区实时统计 · 编码字节 · 不可见字符）/ 文本对比（行内高亮 · 忽略空白/大小写 · 差异跳转 · unified diff）",
     "Cron 表达式": "页签：执行计划 / 书写规范",
@@ -12006,7 +12119,6 @@ TOOL_TIPS = {
     "房贷计算器": "功能：等额本息 / 等额本金",
     "图片处理": "页签：转 Base64 / 格式转换 / 缩放压缩",
     "文字雨": "功能：桌面字符雨特效，开启时自动防黑屏（开关）",
-    "防黑屏": "功能：阻止系统休眠与屏幕关闭（开关）",
     "对象存储": "功能：连自己的 MinIO · 列桶与目录、上传/下载、预览、复制直链、删除 · 配置与密钥只存本机",
     "模拟锁屏": "功能：模仿 Windows / macOS 的全屏锁屏界面（时间日期 · 点击解锁），人走后挡住桌面，同时让电脑保持唤醒、后台程序继续运行",
     "数字转换": "页签：进制转换（二进制 / 八进制 / 十进制 / 十六进制）/ 罗马数字 / 金额大写",
@@ -12045,19 +12157,19 @@ PINYIN_MAP = {
     "shuju": ["数据格式"],
     "yanse": ["颜色转换"],
     "yansezhuanhuan": ["颜色转换"],
-    "quse": ["取色器", "截图贴图"],
-    "quseqi": ["取色器", "截图贴图"],
-    "fangdajing": ["取色器", "截图贴图"],
-    "xiangsu": ["截图贴图"],
-    "wenzishibie": ["截图贴图"],
-    "shibie": ["截图贴图"],
-    "pingmu": ["取色器", "截图贴图"],
-    "jietu": ["截图贴图"],
-    "jieping": ["截图贴图"],
-    "tietu": ["截图贴图"],
-    "jietutietu": ["截图贴图"],
-    "quwenzi": ["截图贴图"],
-    "zhuawen": ["截图贴图"],
+    "quse": ["截图"],
+    "quseqi": ["截图"],
+    "fangdajing": ["截图"],
+    "xiangsu": ["截图"],
+    "wenzishibie": ["截图"],
+    "shibie": ["截图"],
+    "pingmu": ["截图"],
+    "jietu": ["截图"],
+    "jieping": ["截图"],
+    "tietu": ["截图"],
+    "jietutietu": ["截图"],
+    "quwenzi": ["截图"],
+    "zhuawen": ["截图"],
     "changjietu": ["长截图"],
     "gundongjietu": ["长截图"],
     "scrollshot": ["长截图"],
@@ -12112,12 +12224,12 @@ PINYIN_MAP = {
     "tupian": ["图片处理"],
     "wenziyu": ["文字雨"],
     "yu": ["文字雨"],
-    "fangheiping": ["防黑屏"],
+    
     "monisuoping": ["模拟锁屏"],
     "suoping": ["模拟锁屏"],
     "lock": ["模拟锁屏"],
-    "heiping": ["防黑屏"],
-    "xiuxi": ["防黑屏"],
+    
+    
     "jinzhi": ["数字转换"],
     "shuzi": ["数字转换"],
     "eryuan": ["商余计算"],
@@ -13592,6 +13704,19 @@ class SettingsWindow(QMainWindow):
         self.autostart_status.setStyleSheet("color: #57606A; font-size: 12px;")
         layout.addWidget(self.autostart_status)
 
+        layout.addWidget(self._group_title("防黑屏"))
+        self.awake_check = QCheckBox("阻止系统休眠与屏幕关闭")
+        self.awake_check.setChecked(bool(getattr(self.main, "_awake_on", False)))
+        self.awake_check.toggled.connect(self.on_awake_toggled)
+        layout.addWidget(self.awake_check)
+        self.awake_status = QLabel(
+            ("屏幕不会自动变黑，适合演示、跑长任务、看日志。macOS 用 caffeinate -d -i -u 实现，退出应用或取消勾选即恢复。"
+             if platform.system() == "Darwin"
+             else "屏幕不会自动变黑，适合演示、跑长任务、看日志。退出应用或取消勾选即恢复。"))
+        self.awake_status.setWordWrap(True)
+        self.awake_status.setStyleSheet("color: #57606A; font-size: 12px;")
+        layout.addWidget(self.awake_status)
+
         layout.addWidget(self._group_title("首页排序"))
         sort_row = QHBoxLayout()
         sort_row.setSpacing(8)
@@ -13640,6 +13765,21 @@ class SettingsWindow(QMainWindow):
         self._build_s3_page()
         self.tabs.currentChanged.connect(self._sync_hotkeys)
         self.main.hotkey.status_changed.connect(self._refresh_shortcut_status)
+
+    def on_awake_toggled(self, checked):
+        self.main.set_awake(bool(checked))
+        self.awake_check.blockSignals(True)
+        self.awake_check.setChecked(bool(getattr(self.main, "_awake_on", False)))
+        self.awake_check.blockSignals(False)
+
+    def sync_awake(self, on):
+        """文字雨等联动改了防黑屏状态时，同步这里的勾选。"""
+        try:
+            self.awake_check.blockSignals(True)
+            self.awake_check.setChecked(bool(on))
+            self.awake_check.blockSignals(False)
+        except Exception:
+            pass
 
     def _build_s3_page(self):
         page = QWidget()
@@ -14037,11 +14177,7 @@ class SettingsWindow(QMainWindow):
         note.setWordWrap(True)
         note.setStyleSheet("color: #697386; font-size: 11px; line-height: 1.5;")
         body_layout.addWidget(note)
-        body_layout.addWidget(self._group_title("取色器内置按键"))
-        local = QLabel("C  复制并退出     X  切换 HEX / RGB     Esc / 左键 / 右键  退出")
-        local.setWordWrap(True)
-        local.setStyleSheet("color: #57606A; background: #F8FAFC; border-radius: 6px; padding: 10px; font-size: 12px;")
-        body_layout.addWidget(local)
+        # 取色器已从启动器移除，其全屏取色按键提示随之取消；截屏取色见下方提示
         capture_hint = QLabel("截屏取色：像素放大镜 · C 复制颜色并退出 · X 切换 HEX / RGB\n截屏：框选后调整 / 标注 · Enter / Ctrl+C 复制截图 · Ctrl+T 贴图（不改剪贴板）· Esc 退出 · 右键重选\n文字识别：框选后点击识别按钮 / Ctrl+O，识别后在旁窗查看 / 编辑 / 选中复制，不自动复制或退出；无文字或失败可调整选区重试\n贴图：拖动移动 · 滚轮缩放 · Ctrl+滚轮调透明度 · 双击 / Esc 隐藏 · 全局显隐快捷键恢复")
         capture_hint.setWordWrap(True)
         capture_hint.setStyleSheet("color: #697386; font-size: 11px;")
@@ -15076,6 +15212,27 @@ def _mac_hold_back(window, prev_pid, delays=(0, 90, 260, 600)):
         QTimer.singleShot(delay, step)
 
 
+class _BottomFade(QWidget):
+    """内容区底部渐隐：卡片在底栏灰线上方柔和收边，不留一条硬切的白带。"""
+
+    def __init__(self, parent=None, color="#F6F8FC"):
+        super().__init__(parent)
+        self._color = QColor(color)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        h = max(1, self.height())
+        grad = QLinearGradient(0, 0, 0, h)
+        c = self._color
+        grad.setColorAt(0.0, QColor(c.red(), c.green(), c.blue(), 0))
+        grad.setColorAt(0.55, QColor(c.red(), c.green(), c.blue(), 170))
+        grad.setColorAt(1.0, QColor(c.red(), c.green(), c.blue(), 255))
+        painter.fillRect(self.rect(), QBrush(grad))
+
+
 class ToolboxWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -15088,7 +15245,8 @@ class ToolboxWindow(QMainWindow):
         h = int(screen.height() * 0.68)
         self._default_w, self._default_h = w, h
         self._default_size_applied = False
-        self.setGeometry(screen.x() + (screen.width() - w) // 2,
+        # 贴屏幕右侧打开，垂直居中
+        self.setGeometry(screen.x() + screen.width() - w,
                          screen.y() + (screen.height() - h) // 2, w, h)
         # 允许缩到很窄（侧边贴着用）；内容按宽度自适应，见 _adapt_narrow_layout
         self.setMinimumSize(100, 180)
@@ -15229,24 +15387,23 @@ class ToolboxWindow(QMainWindow):
         self._rain_overlay = None
         self._locker = None
         self._rain_saved_awake = None
+        self._awake_on = False  # 防黑屏状态（入口已移到「设置 → 防黑屏」）
         self.all_buttons = {}  # 存储按钮引用用于搜索过滤
         self.sections = []  # 存储 (section_widget, [button_texts]) 用于搜索时隐藏空分类
         self._tool_callbacks = {}
 
         self.create_section("系统与桌面", [
-            "网络诊断", "进程管理", "配置", "截图贴图", "长截图", "取色器", "图片处理",
-            "防黑屏", "模拟锁屏", "文字雨", "对象存储"
+            "网络诊断", "进程管理", "配置", "截图", "长截图", "图片处理",
+            "模拟锁屏", "文字雨", "对象存储"
         ], {
             "网络诊断": self.show_network,
             "对象存储": self.show_s3_browser,
             "进程管理": self.show_process_search,
             "配置": self.show_config,
-            "截图贴图": self.show_screenshots,
+            "截图": self.show_screenshots,
             "长截图": self.show_long_shot,
-            "取色器": self.show_screen_pick,
             "图片处理": self.show_image_tool
         }, {
-            "防黑屏": self.set_awake,
             "模拟锁屏": self.set_fake_lock,
             "文字雨": self.set_matrix_rain
         })
@@ -15315,11 +15472,6 @@ class ToolboxWindow(QMainWindow):
                 if n not in assigned:
                     assigned.add(n)
                     self.tool_order[cat].append(n)
-        # 新工具默认会被追加到末尾；「模拟锁屏」挪到「防黑屏」旁边，语义上是一组
-        for names in self.tool_order.values():
-            if "模拟锁屏" in names and "防黑屏" in names:
-                names.remove("模拟锁屏")
-                names.insert(names.index("防黑屏") + 1, "模拟锁屏")
         self.apply_tool_order()
 
         self.empty_search_label = QLabel("没有找到匹配的工具\n试试功能名称、拼音，或清除搜索。")
@@ -15369,6 +15521,22 @@ class ToolboxWindow(QMainWindow):
 
         scroll.verticalScrollBar().valueChanged.connect(update_top_fade)
         update_top_fade(0)
+
+        # 底部渐隐：内容还没滚到底时，让卡片在灰线上方淡出，而不是被硬切
+        self._scroll_area = scroll
+        self._bottom_fade = _BottomFade(scroll)
+        self._bottom_fade.raise_()
+        scroll.installEventFilter(self)
+
+        def update_bottom_fade(*_):
+            bar = scroll.verticalScrollBar()
+            self._bottom_fade.setVisible(bar.maximum() > 0 and bar.value() < bar.maximum())
+            self._bottom_fade.raise_()
+
+        scroll.verticalScrollBar().valueChanged.connect(update_bottom_fade)
+        scroll.verticalScrollBar().rangeChanged.connect(update_bottom_fade)
+        update_bottom_fade()
+
         main_layout.addWidget(scroll, 1)
 
         bottom_bar = QFrame()
@@ -15376,7 +15544,7 @@ class ToolboxWindow(QMainWindow):
         bottom_bar.setStyleSheet("QFrame#launcherFooter { border-top: 1px solid #E1E7F0; }")
         bottom_layout = QHBoxLayout(bottom_bar)
         # 负边距把底栏文字往窗口边缘再推 6px（主体布局左右各 18）
-        bottom_layout.setContentsMargins(-6, 10, -6, 0)
+        bottom_layout.setContentsMargins(-6, 4, -6, 0)
         bottom_layout.setSpacing(10)
 
         self.cpu_label = QLabel("CPU: --")
@@ -15410,7 +15578,7 @@ class ToolboxWindow(QMainWindow):
         settings_btn.setFont(ui_font(10, 12))
         # 无边框后不再留按钮外框的宽度，按文字宽度 + 小内边距
         self._settings_btn_w = settings_btn.fontMetrics().horizontalAdvance("设置") + 8
-        settings_btn.setFixedSize(self._settings_btn_w, 30)
+        settings_btn.setFixedSize(self._settings_btn_w, 22)
         settings_btn.setCursor(QCursor(Qt.PointingHandCursor))
         settings_btn.setToolTip("快捷键 / 开机自启 / 首页排序 / 缓存目录 / 源码仓库 / 检查更新")
         settings_btn.setStyleSheet("""
@@ -15428,7 +15596,7 @@ class ToolboxWindow(QMainWindow):
         self.update_btn = QPushButton("检查更新")
         self.update_btn.setFont(ui_font(10, 12))
         self._update_btn_w = self.update_btn.fontMetrics().horizontalAdvance("检查更新") + 8
-        self.update_btn.setFixedSize(self._update_btn_w, 30)
+        self.update_btn.setFixedSize(self._update_btn_w, 22)
         self.update_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.update_btn.setToolTip("检查是否有新版本")
         self.update_btn.setStyleSheet("""
@@ -15463,7 +15631,7 @@ class ToolboxWindow(QMainWindow):
         elif action == "long_capture":
             self.show_long_shot()
         elif action in ("capture", "capture_copy", "paste_image", "toggle_pins"):
-            self._add_to_history("截图贴图")
+            self._add_to_history("截图")
             tool = self._get_screenshot_tool()
             callbacks = {"capture": tool.capture, "capture_copy": tool.capture_copy,
                          "paste_image": tool.paste,
@@ -15738,6 +15906,7 @@ class ToolboxWindow(QMainWindow):
         layout.invalidate()
 
     def set_awake(self, active):
+        self._awake_on = bool(active)
         try:
             if platform.system() == "Darwin":
                 if active:
@@ -15762,10 +15931,14 @@ class ToolboxWindow(QMainWindow):
                     state |= ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
                 ctypes.windll.kernel32.SetThreadExecutionState(state)
         except Exception as e:
-            if active:
-                self.toggle_buttons["防黑屏"].setChecked(False)
+            self._awake_on = False
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "防黑屏", f"无法启动防休眠: {e}")
+        if self.settings_window is not None:
+            try:
+                self.settings_window.sync_awake(self._awake_on)
+            except Exception:
+                pass
 
     def _overlays_covering_screen(self):
         if self._locker is not None and self._locker.is_locked():
@@ -15795,7 +15968,6 @@ class ToolboxWindow(QMainWindow):
             btn.blockSignals(False)
 
     def set_matrix_rain(self, active):
-        awake_btn = self.toggle_buttons.get("防黑屏")
         if active:
             if self._rain_overlay is None:
                 self._rain_overlay = MatrixRainOverlay(
@@ -15807,17 +15979,17 @@ class ToolboxWindow(QMainWindow):
                 pass
             self._rain_overlay.start()
             # 文字雨自带防黑屏：记录开启前的状态，便于关闭时还原
-            if awake_btn is not None and not awake_btn.isChecked():
+            if not self._awake_on:
                 self._rain_saved_awake = False
-                awake_btn.setChecked(True)
+                self.set_awake(True)
             else:
                 self._rain_saved_awake = True
         else:
             if self._rain_overlay is not None:
                 self._rain_overlay.stop()
             # 仅当防黑屏是文字雨带起来的（用户没主动开），才关回去
-            if self._rain_saved_awake is False and awake_btn is not None:
-                awake_btn.setChecked(False)
+            if self._rain_saved_awake is False:
+                self.set_awake(False)
             self._rain_saved_awake = None
 
     def _tray_icon(self):
@@ -16076,6 +16248,7 @@ class ToolboxWindow(QMainWindow):
         self.color_window.activateWindow()
 
     def show_screen_pick(self):
+        """全屏取色：启动器已去掉入口，方法保留（截屏取色与内部调用仍依赖这套放大镜逻辑）。"""
         if self._screen_pick_overlay is not None:
             self._screen_pick_overlay.close()
         self._screen_pick_prev_pid = _mac_frontmost_pid()
@@ -16275,7 +16448,11 @@ class ToolboxWindow(QMainWindow):
         return terms[:8]
 
     def _history_items(self, mode):
-        return self.usage_history if mode == "recent" else self.search_history
+        if mode == "recent":
+            # 已下线的工具（如取色器）不再出现在最近使用里
+            names = getattr(self, "all_buttons", {}) or {}
+            return [v for v in self.usage_history if v in names]
+        return self.search_history
 
     def _save_launcher_history(self, mode):
         path = TOOL_USAGE_HISTORY_PATH if mode == "recent" else SEARCH_HISTORY_PATH
@@ -16507,7 +16684,12 @@ class ToolboxWindow(QMainWindow):
         self._refresh_history_display()
 
     def eventFilter(self, obj, event):
-        if obj is self.history_widget and event.type() == QEvent.Resize:
+        if obj is getattr(self, "_scroll_area", None) and event.type() == QEvent.Resize:
+            fade = getattr(self, "_bottom_fade", None)
+            if fade is not None:
+                fade.setGeometry(0, max(0, obj.height() - 26), obj.width(), 26)
+                fade.raise_()
+        elif obj is self.history_widget and event.type() == QEvent.Resize:
             self._refresh_history_display()
         elif event.type() == QEvent.KeyPress and obj in self.history_tabs.values():
             if self._switch_history_tab(obj, event):

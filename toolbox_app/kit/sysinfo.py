@@ -3,6 +3,7 @@
 只做数据采集，不涉及界面；全部是平台命令的封装，命令固定不拼接用户输入。
 """
 import csv
+import ctypes
 import io
 import os
 import platform
@@ -12,6 +13,11 @@ import struct
 import subprocess
 import time
 
+try:  # ctypes.wintypes 只在 Windows 上存在
+    from ctypes import wintypes
+except ImportError:  # pragma: no cover - macOS 分支用不到
+    wintypes = None
+
 from toolbox_app.natives import win_no_console
 
 
@@ -19,7 +25,7 @@ def get_effective_ip():
     system = platform.system()
     try:
         if system == "Windows":
-            output = subprocess.check_output("ipconfig", shell=True, text=True, encoding="gbk", errors="ignore")
+            output = subprocess.check_output(_win_exe("ipconfig.exe"), text=True, encoding="gbk", errors="ignore")
             lines = output.splitlines()
             adapters = []
             current = {"name": "", "ip": "", "mac": ""}
@@ -202,26 +208,142 @@ def short_process_name(name):
     return name
 
 
+def _win_exe(name):
+    """按绝对路径找 Windows 自带命令：不依赖 PATH（精简环境里 PATH 常常没有 System32）。"""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    for sub in ("System32", os.path.join("System32", "WindowsPowerShell", "v1.0")):
+        path = os.path.join(root, sub, name)
+        if os.path.exists(path):
+            return path
+    return name
+
+
+if wintypes is not None:
+    class _WinMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t)]
+else:  # pragma: no cover - macOS / Linux 用不到进程表结构
+    _WinMemoryCounters = None
+
+
+def _win_window_titles():
+    """PID -> 该进程第一个可见窗口的标题。"""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    titles = {}
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _collect(hwnd, _param):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        titles.setdefault(int(pid.value), title)
+        return True
+
+    user32.EnumWindows(callback(_collect), 0)
+    return titles
+
+
+def _win_list_processes():
+    """用 ctypes 直接问系统要进程表：不用起子进程，也不受 PATH 影响（毫秒级）。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_WinMemoryCounters), wintypes.DWORD]
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    capacity = 2048
+    pids = (wintypes.DWORD * capacity)()
+    needed = wintypes.DWORD()
+    count = 0
+    for _ in range(4):
+        if not psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(needed)):
+            return []
+        count = needed.value // ctypes.sizeof(wintypes.DWORD)
+        if count < capacity:
+            break
+        capacity = max(count * 2, 1)
+        pids = (wintypes.DWORD * capacity)()
+
+    titles = _win_window_titles()
+    rows = []
+    seen = set()
+    for index in range(min(count, len(pids))):
+        pid = int(pids[index])
+        if pid <= 0 or pid in seen:
+            continue
+        seen.add(pid)
+        name = ""
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                size = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    name = buf.value.rsplit("\\", 1)[-1]
+            finally:
+                kernel32.CloseHandle(handle)
+        if not name:
+            continue  # 系统保护进程连名字都拿不到，留着只会是一行 "?"
+        mem_kb = 0
+        handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)  # QUERY_INFORMATION | VM_READ
+        if handle:
+            try:
+                counters = _WinMemoryCounters()
+                counters.cb = ctypes.sizeof(_WinMemoryCounters)
+                if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                    mem_kb = int(counters.WorkingSetSize) // 1024
+            finally:
+                kernel32.CloseHandle(handle)
+        rows.append({"pid": pid, "name": name, "mem_kb": mem_kb,
+                     "title": titles.get(pid, "")})
+    return rows
+
+
 def list_processes():
-    """全量进程快照：名称 / PID / 内存KB / 窗口标题。命令固定，不拼接任何用户输入。"""
+    """全量进程快照：名称 / PID / 内存KB / 窗口标题。"""
     rows = []
     try:
         if platform.system() == "Windows":
-            script = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-                      "Get-Process | Select-Object Name,Id,WorkingSet,MainWindowTitle"
-                      "| ConvertTo-Csv -NoTypeInformation")
-            raw = subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                                 capture_output=True, timeout=25, **win_no_console()).stdout
-            for rec in csv.DictReader(io.StringIO(raw.decode("utf-8", "ignore"))):
-                try:
-                    pid = int(rec.get("Id", ""))
-                    mem = int(rec.get("WorkingSet", "0") or 0)
-                except ValueError:
-                    continue
-                rows.append({"pid": pid,
-                             "name": rec.get("Name") or "",
-                             "mem_kb": mem // 1024,
-                             "title": (rec.get("MainWindowTitle") or "").strip()})
+            rows = _win_list_processes()
+            if not rows:  # ctypes 万一被安全软件拦下，再退回系统命令兜底
+                script = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+                          "Get-Process | Select-Object Name,Id,WorkingSet,MainWindowTitle"
+                          "| ConvertTo-Csv -NoTypeInformation")
+                raw = subprocess.run([_win_exe("powershell.exe"), "-NoProfile", "-Command", script],
+                                     capture_output=True, timeout=25, **win_no_console()).stdout
+                for rec in csv.DictReader(io.StringIO(raw.decode("utf-8", "ignore"))):
+                    try:
+                        pid = int(rec.get("Id", ""))
+                        mem = int(rec.get("WorkingSet", "0") or 0)
+                    except ValueError:
+                        continue
+                    rows.append({"pid": pid,
+                                 "name": rec.get("Name") or "",
+                                 "mem_kb": mem // 1024,
+                                 "title": (rec.get("MainWindowTitle") or "").strip()})
         else:
             output = subprocess.check_output(["ps", "-axo", "pid=,rss=,comm="],
                                              text=True, errors="ignore")
@@ -245,8 +367,8 @@ def process_port_map():
     owned = {}
     try:
         if platform.system() == "Windows":
-            output = subprocess.check_output("netstat -ano", shell=True, text=True,
-                                             encoding="gbk", errors="ignore")
+            output = subprocess.check_output([_win_exe("netstat.exe"), "-ano"], text=True,
+                                             encoding="gbk", errors="ignore", timeout=20)
             for line in output.splitlines():
                 parts = line.split()
                 if (len(parts) >= 5 and parts[0].upper().startswith("TCP")) or \
@@ -282,7 +404,8 @@ def kill_process(pid):
     system = platform.system()
     try:
         if system == "Windows":
-            subprocess.run(f"taskkill /PID {pid} /F", shell=True, capture_output=True)
+            subprocess.run([_win_exe("taskkill.exe"), "/PID", str(pid), "/F"],
+                           capture_output=True, **win_no_console())
         else:
             subprocess.run(["kill", "-9", str(pid)], capture_output=True)
         return True
@@ -345,7 +468,8 @@ def _uptime_text(seconds):
 
 def _run_json_powershell(script):
     try:
-        raw = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        raw = subprocess.run([_win_exe("powershell.exe"), "-NoProfile", "-NonInteractive",
+                          "-Command", script],
                              capture_output=True, timeout=30, **win_no_console()).stdout
     except Exception:
         return {}

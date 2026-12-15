@@ -28,7 +28,8 @@ S3_SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "s
 UPDATE_TARGET_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "update_target.json")
 
 TOOL_RENAMES = {
-    "屏幕取色": "取色器", "打卡提醒": "提醒事项", "时间戳": "日期时间",
+    "截图贴图": "截图",
+    "打卡提醒": "提醒事项", "时间戳": "日期时间",
     "文本对比": "文本工具", "文本统计": "文本工具",
     "二维码": "生成器", "条形码": "生成器", "UUID": "生成器", "随机数": "生成器",
     "Ping 测试": "网络诊断", "DNS 查询": "网络诊断", "路由追踪": "网络诊断",

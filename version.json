@@ -1,39 +1,39 @@
 {
-  "version": "1.0.73",
-  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/Toolbox-macos.zip",
-  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/Toolbox-windows.zip",
-  "changelog": "v1.0.73\n- 主窗口可以缩到 100px 宽：覆写最小尺寸提示绕开布局算出的 562 下限，按钮随宽度在 96~40 收缩并省略文案，极窄时收起外边距\n- 默认宽度改成「刚好三列」（378px），首次显示后强制压回该尺寸，不再被系统撑大\n- 底部栏分级收起：IP/检查更新 → CPU/内存；窄窗下内存文案压缩成百分比\n- 设置、检查更新按钮去掉边框改蓝字，宽度按文字计算，底栏左右边距各收紧 6px\n- 最近使用 / 搜索记录固定单行展示，移除右侧「全部」按钮及其下拉菜单\n- macOS 截图与长截图收尾不再把主窗口拉到前台（多点校正 + orderBack）",
+  "version": "1.0.74",
+  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/Toolbox-macos.zip",
+  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/Toolbox-windows.zip",
+  "changelog": "v1.0.74: 贴右侧打开 / 取色器下线 / 截图改名 / 防黑屏入设置 / 底栏变薄与渐隐 / JSON 深层 key 自适应 / Windows 原生进程枚举",
   "ocr_runtime": {
-    "version": "1.0.73",
+    "version": "1.0.74",
     "windows": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/ocr-runtime-windows.zip",
-      "sha256": "42d619e501b66948dde718908281e4470ecb8e0f6c7d74678c02e229cf4265ba",
-      "size": 96623634
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/ocr-runtime-windows.zip",
+      "sha256": "1fa1ba9fdfba2c3e7a63fe763082fe3c4e845d9cc2f4b70977319fbffabddcaf",
+      "size": 96625762
     },
     "windows_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/ocr-runtime-windows.zip",
-      "sha256": "42d619e501b66948dde718908281e4470ecb8e0f6c7d74678c02e229cf4265ba",
-      "size": 96623634
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/ocr-runtime-windows.zip",
+      "sha256": "1fa1ba9fdfba2c3e7a63fe763082fe3c4e845d9cc2f4b70977319fbffabddcaf",
+      "size": 96625762
     },
     "windows_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/ocr-runtime-windows-312.zip",
-      "sha256": "bf27eb2774319f552df0f74ac023237406415891fefef6b402e63113d6116185",
-      "size": 96548727
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/ocr-runtime-windows-312.zip",
+      "sha256": "1903f3a971a2bc3b85ddb8106823b447a7f52f4ec4c054612d48ce6d52fd418f",
+      "size": 96550895
     },
     "macos": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/ocr-runtime-macos.zip",
-      "sha256": "3b3986267a45b06229773811da7ba841ae4fd845161c4fb6973843c0ad2ba920",
-      "size": 83249730
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/ocr-runtime-macos.zip",
+      "sha256": "95761e601635414bea8c6ae291e767d2eae35c71523fbe8e7c4c9f069bf7579f",
+      "size": 83252018
     },
     "macos_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/ocr-runtime-macos.zip",
-      "sha256": "3b3986267a45b06229773811da7ba841ae4fd845161c4fb6973843c0ad2ba920",
-      "size": 83249730
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/ocr-runtime-macos.zip",
+      "sha256": "95761e601635414bea8c6ae291e767d2eae35c71523fbe8e7c4c9f069bf7579f",
+      "size": 83252018
     },
     "macos_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.73/ocr-runtime-macos-312.zip",
-      "sha256": "8f0f6840a774fa7c2b1bfbfa7664e312b876de30904c667cf8546681b7a24bd3",
-      "size": 83238558
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.74/ocr-runtime-macos-312.zip",
+      "sha256": "e9280178342d63b9de2c0df7a14959808df5ed119f31d084eeaf20778f92d831",
+      "size": 83240760
     }
   }
 }

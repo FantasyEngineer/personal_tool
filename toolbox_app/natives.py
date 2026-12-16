@@ -626,3 +626,191 @@ def clipboard_sequence():
     except Exception:
         return None
     return None
+
+
+def simulate_paste():
+    """把剪贴板内容粘贴到当前前台应用（macOS 发 ⌘V，Windows 发 Ctrl+V）。
+
+    需要「合成键鼠 / 辅助功能」权限；没权限时什么都不会发生，返回 False，
+    调用方据此提示用户手动按一遍快捷键。
+    """
+    import platform
+    try:
+        if platform.system() == "Darwin":
+            import ctypes
+            import ctypes.util
+            cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
+            cg.CGPreflightPostEventAccess.restype = ctypes.c_bool
+            if not cg.CGPreflightPostEventAccess():
+                return False
+            cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+            cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+            cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong]
+            cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+            for down in (True, False):
+                event = cg.CGEventCreateKeyboardEvent(None, 9, down)   # kVK_ANSI_V = 9
+                if not event:
+                    return False
+                cg.CGEventSetFlags(event, 0x100000)                   # kCGEventFlagMaskCommand
+                cg.CGEventPost(0, event)                              # kCGHIDEventTap
+            return True
+        if platform.system() == "Windows":
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.keybd_event(0x11, 0, 0, 0)        # Ctrl down
+            user32.keybd_event(0x56, 0, 0, 0)        # V down
+            user32.keybd_event(0x56, 0, 2, 0)        # V up
+            user32.keybd_event(0x11, 0, 2, 0)        # Ctrl up
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def foreground_window():
+    """Windows：当前前台窗口句柄；弹框后要把焦点还回去。"""
+    import platform
+    if platform.system() != "Windows":
+        return None
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow()) or None
+    except Exception:
+        return None
+
+
+def activate_window(hwnd):
+    """Windows：把指定窗口拉回前台。"""
+    if not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def mac_make_key_window(widget):
+    """macOS：把 widget 对应的 NSWindow 强行设成 key window。
+
+    后台应用弹窗（Qt.Tool / Qt.Popup）经常只画出来却拿不到键盘：Qt 的
+    activateWindow() 在 macOS 14 上会被系统压制，这里直接走 NSWindow API。
+    """
+    if not _mac_is_cocoa():
+        return False
+    import ctypes
+    try:
+        objc = _mac_objc_runtime()
+        send = objc.objc_msgSend
+        send.restype = ctypes.c_void_p
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        view = ctypes.c_void_p(int(widget.winId()))
+        if not view:
+            return False
+        window = send(view, objc.sel_registerName(b"window"))
+        if not window:
+            return False
+        nsapp = send(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        if nsapp:
+            send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+            send(nsapp, objc.sel_registerName(b"activateIgnoringOtherApps:"), 1)
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        send(window, objc.sel_registerName(b"makeKeyAndOrderFront:"))
+        return True
+    except Exception:
+        return False
+
+
+def mac_float_window(widget, level=101):
+    """macOS：把窗口抬到浮层（默认 101 = kCGPopUpMenuWindowLevel）且不随后台隐藏。
+
+    面板不能激活应用否则会整片切前台，只抬层级 + 允许出现在任何 Space。
+    """
+    if not _mac_is_cocoa():
+        return False
+    import ctypes
+    try:
+        objc = _mac_objc_runtime()
+        send = objc.objc_msgSend
+        send.restype = ctypes.c_void_p
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        view = ctypes.c_void_p(int(widget.winId()))
+        if not view:
+            return False
+        window = send(view, objc.sel_registerName(b"window"))
+        if not window:
+            return False
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_longlong]
+        # CanJoinAllSpaces(1) | Stationary(2) | FullScreenAuxiliary(128)
+        send(window, objc.sel_registerName(b"setCollectionBehavior:"), 1 | 4 | 128)
+        send(window, objc.sel_registerName(b"setLevel:"), int(level))
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        send(window, objc.sel_registerName(b"setHidesOnDeactivate:"), 0)
+        return True
+    except Exception:
+        return False
+
+
+def mac_mouse_button_down():
+    """macOS：鼠标左键当前是否按下（NSEvent.pressedMouseButtons，不依赖焦点）。"""
+    if not _mac_is_cocoa():
+        return False
+    import ctypes
+    try:
+        objc = _mac_objc_runtime()
+        send = objc.objc_msgSend
+        send.restype = ctypes.c_ulong
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        pressed = send(objc.objc_getClass(b"NSEvent"), objc.sel_registerName(b"pressedMouseButtons"))
+        return bool(int(pressed) & 1)
+    except Exception:
+        return False
+
+
+def mac_app_policy(accessory):
+    """macOS：切应用的激活策略。
+
+    accessory=True 时应用变成「附件型」：没有 Dock 图标、也不改菜单栏，但可以
+    激活并拿到键盘焦点——正好用来让弹出面板能收方向键，又不把主窗口拉到前台。
+    accessory=False 恢复常规定律。返回是否成功。
+    """
+    if not _mac_is_cocoa():
+        return False
+    import ctypes
+    try:
+        objc = _mac_objc_runtime()
+        send = objc.objc_msgSend
+        send.restype = ctypes.c_void_p
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        nsapp = send(objc.objc_getClass(b"NSApplication"),
+                     objc.sel_registerName(b"sharedApplication"))
+        if not nsapp:
+            return False
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+        send.restype = ctypes.c_bool
+        send(nsapp, objc.sel_registerName(b"setActivationPolicy:"), 1 if accessory else 0)
+        return True
+    except Exception:
+        return False
+
+
+def mac_activate_app(ignore_other=True):
+    """macOS：把本应用激活到最前（配合 accessory 策略时不显示任何窗口）。"""
+    if not _mac_is_cocoa():
+        return False
+    import ctypes
+    try:
+        objc = _mac_objc_runtime()
+        send = objc.objc_msgSend
+        send.restype = ctypes.c_void_p
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        nsapp = send(objc.objc_getClass(b"NSApplication"),
+                     objc.sel_registerName(b"sharedApplication"))
+        if not nsapp:
+            return False
+        send.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+        send(nsapp, objc.sel_registerName(b"activateIgnoringOtherApps:"), bool(ignore_other))
+        return True
+    except Exception:
+        return False

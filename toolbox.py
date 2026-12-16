@@ -90,7 +90,7 @@ from toolbox_app.natives import (
     _mac_frontmost_pid, _mac_reactivate, _mac_activate_app,
     mac_input_access, mac_request_post_event_access,
     window_rects_in, window_at, window_show_without_activating,
-    clipboard_sequence,
+    clipboard_sequence, simulate_paste, foreground_window, activate_window, mac_float_window, mac_mouse_button_down, mac_app_policy, mac_activate_app, mac_make_key_window,
 )
 from toolbox_app.kit.sysinfo import (
     collect_system_info, get_effective_ip, get_system_stats, human_mem, kill_process,
@@ -12902,6 +12902,13 @@ class ClipboardHistoryWindow(QMainWindow):
         if entry is None:
             QMessageBox.information(self, "剪贴板历史", "先选一条记录。")
             return
+        if self.copy_entry(entry):
+            self.info_label.setText("已复制到剪贴板 · 共 %d 条" % len(self.items))
+
+    def copy_entry(self, entry, quiet=False):
+        """把指定条目写回系统剪贴板；返回是否成功。quiet 时不弹提示框（快选面板用）。"""
+        if not entry:
+            return False
         cb = QApplication.clipboard()
         self._capturing = True
         try:
@@ -12909,21 +12916,23 @@ class ClipboardHistoryWindow(QMainWindow):
                 path = self._entry_path(entry)
                 pix = QPixmap(path) if os.path.exists(path) else QPixmap()
                 if pix.isNull():
-                    QMessageBox.warning(self, "剪贴板历史", "图片文件不存在了。")
-                    return
+                    if not quiet:
+                        QMessageBox.warning(self, "剪贴板历史", "图片文件不存在了。")
+                    return False
                 cb.setPixmap(pix)
                 self._last_key = self._file_digest(path)
             else:
                 text = self.entry_text(entry)
                 if not text:
-                    QMessageBox.warning(self, "剪贴板历史", "这条记录的内容读不到了。")
-                    return
+                    if not quiet:
+                        QMessageBox.warning(self, "剪贴板历史", "这条记录的内容读不到了。")
+                    return False
                 cb.setText(text)
                 # 记下这次写的指纹，免得监听又把它当成新内容存一遍
                 self._last_key = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
         finally:
             self._capturing = False
-        self.info_label.setText("已复制到剪贴板 · 共 %d 条" % len(self.items))
+        return True
 
     @staticmethod
     def _file_digest(path):
@@ -12983,6 +12992,276 @@ class ClipboardHistoryWindow(QMainWindow):
             _write_text(self.index_path, payload)
         except (OSError, ValueError):
             pass
+
+
+def _palette_log(msg):
+    """快选面板的排查日志：快捷键按了没反应时，先看 ~/.personal_toolbox/palette.log。"""
+    try:
+        path = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "palette.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def paste_entry_to_app(history, entry, prev_target=None, on_result=None):
+    """把快选出来的条目写回剪贴板并粘贴到刚才的应用；复制失败返回 False。"""
+    if not history.copy_entry(entry, quiet=True):
+        return False
+    if prev_target:
+        try:
+            if platform.system() == "Darwin":
+                _mac_reactivate(prev_target)
+            elif platform.system() == "Windows":
+                activate_window(prev_target)
+        except Exception:
+            pass
+
+    def _send():
+        ok = simulate_paste()
+        if on_result is not None:
+            on_result(bool(ok))
+
+    # 等系统把前台交还给目标应用再发按键，否则 ⌘V 会落在工具箱自己身上
+    QTimer.singleShot(220, _send)
+    return True
+
+
+class ClipboardPalette(QDialog):
+    """快捷键呼出的剪贴板快选：浮在鼠标位置，但不激活应用、不切前台。
+
+    因为不抢前台就拿不到键盘焦点，所以主路径是鼠标点一条即粘；想搜关键词时
+    点一下搜索框（这属于用户主动操作，系统才允许激活），之后键盘走 Qt 正常处理。
+    """
+
+    picked = pyqtSignal(object)
+    MAX_ROWS = 40
+
+    def __init__(self, history, parent=None):
+        super().__init__(parent)
+        self.history = history
+        self.entries = []
+        self._cg = None
+        self._mouse_prev = False
+        self._poller = None
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setFixedWidth(380)
+        self.setStyleSheet(
+            "QDialog { background: #FFFFFF; border: 1px solid #D6DEE8; }"
+            "QLineEdit { background: #F5F7FA; border: 1px solid #E3E9F1; border-radius: 6px;"
+            " padding: 7px 9px; font-size: 13px; color: #202124; }"
+            "QLineEdit:focus { border: 1px solid #1A73E8; background: #FFFFFF; }"
+            "QListWidget { border: none; background: transparent; font-size: 12px; color: #202124; }"
+            "QListWidget::item { padding: 5px 4px; border-radius: 5px; }"
+            "QListWidget::item:selected { background: #E8F0FE; color: #174EA6; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 8)
+        layout.setSpacing(8)
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("点这里可输入关键词…")
+        self.search.textChanged.connect(self._fill)
+        self.search.installEventFilter(self)
+        layout.addWidget(self.search)
+        self.list = QListWidget(self)
+        self.list.setIconSize(QSize(28, 28))
+        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.list.setWordWrap(False)
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setFixedHeight(300)
+        self.list.itemClicked.connect(lambda _item: self.choose())
+        layout.addWidget(self.list)
+        self.hint = QLabel("↑↓ 选择 · 回车粘贴 · Esc 关闭", self)
+        self.hint.setStyleSheet("color: #8A94A6; font-size: 11px;")
+        layout.addWidget(self.hint)
+
+    @staticmethod
+    def _stamp(entry):
+        try:
+            return time.strftime("%H:%M", time.localtime(int(entry.get("ts") or 0)))
+        except (TypeError, ValueError, OSError):
+            return "--:--"
+
+    def _fill(self):
+        keyword = self.search.text().strip().casefold()
+        self.list.clear()
+        self.entries = []
+        for entry in self.history.items:
+            if len(self.entries) >= self.MAX_ROWS:
+                break
+            preview = (entry.get("preview") or "").replace("\n", " ").replace("\r", " ").strip()
+            if entry.get("kind") == "image":
+                label = "图片 %d×%d" % (int(entry.get("w") or 0), int(entry.get("h") or 0))
+            else:
+                label = preview or "(空文本)"
+            if keyword and keyword not in (label + " " + preview).casefold():
+                continue
+            self.entries.append(entry)
+            icon = self.history._entry_icon(entry)
+            stamp = "%s  ·  " % self._stamp(entry)
+            # 自己算省略宽度：列表项的 ElideRight 对长中文仍然会硬切
+            metrics = QFontMetrics(self.list.font())
+            room = self.width() - 26 - (34 if icon is not None else 0) - metrics.width(stamp) - 10
+            shown = metrics.elidedText(label, Qt.ElideRight, max(48, room))
+            item = QListWidgetItem(stamp + shown)
+            if icon is not None:
+                item.setIcon(icon)
+            item.setToolTip(preview[:600])
+            self.list.addItem(item)
+        if self.entries:
+            self.list.setCurrentRow(0)
+        # 只有几条记录时不撑满 300px，避免面板下半截空一块
+        self.list.setFixedHeight(max(60, min(300, self.list.count() * 30 + 8)))
+        self.hint.setText("共 %d 条 · ↑↓ 选择 · 回车粘贴 · Esc 关闭" % len(self.entries)
+                          if self.entries else "没有匹配的记录 · 点面板外收起")
+
+    def popup_at(self, pos):
+        self.search.clear()
+        self._fill()
+        self.adjustSize()
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        width, height = self.width(), self.sizeHint().height()
+        x = min(max(area.left() + 4, pos.x()), area.right() - width - 4)
+        y = pos.y() + 8
+        if y + height > area.bottom() - 4:
+            y = pos.y() - height - 8
+        y = max(area.top() + 4, y)
+        self.move(x, y)
+        if platform.system() == "Darwin":
+            # 先把应用切成「附件型」（无 Dock 图标、不换菜单栏），再激活并让面板成为
+            # key window：这样键盘焦点能进面板，但主窗口不会被拉到前台。
+            self._hide_other_windows()
+            self.show()
+            mac_float_window(self)
+            mac_app_policy(True)
+            mac_activate_app(True)
+            mac_make_key_window(self)
+            # 激活是异步的，隔一小会儿再抢一次 key，否则面板仍然是「只画不接键盘」
+            QTimer.singleShot(80, self._grab_keyboard)
+        else:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        self.search.setFocus()
+        self._start_mouse_poll()
+
+    def _hide_other_windows(self):
+        """激活应用会把已打开的窗口一起顶到前面，先把它们收起来，关掉面板再还回去。"""
+        self._hidden_windows = []
+        try:
+            for widget in QApplication.topLevelWidgets():
+                if widget is self or not widget.isWindow():
+                    continue
+                if widget.isVisible():
+                    widget.hide()
+                    self._hidden_windows.append(widget)
+        except Exception:
+            self._hidden_windows = []
+
+    def _restore_other_windows(self):
+        windows = getattr(self, "_hidden_windows", None) or []
+        self._hidden_windows = []
+        for widget in windows:
+            try:
+                widget.show()
+            except Exception:
+                pass
+
+    def _grab_keyboard(self):
+        """再抢一次键盘焦点（应用激活有延迟，一次不够）。"""
+        if not self.isVisible():
+            return
+        if platform.system() == "Darwin":
+            mac_activate_app(True)
+            mac_make_key_window(self)
+        self.search.setFocus()
+        _palette_log("抢焦点 activeWin=%s" % self.isActiveWindow())
+
+    def choose(self):
+        row = self.list.currentRow()
+        if row < 0 or row >= len(self.entries):
+            return
+        entry = self.entries[row]
+        self.hide()
+        self.picked.emit(entry)
+
+    def _mouse_down(self):
+        if platform.system() == "Darwin":
+            return mac_mouse_button_down()
+        if platform.system() == "Windows":
+            return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+        return False
+
+    def _start_mouse_poll(self):
+        if self._poller is None:
+            self._poller = QTimer(self)
+            self._poller.setInterval(60)
+            self._poller.timeout.connect(self._poll_mouse)
+        self._mouse_prev = self._mouse_down()
+        self._poller.start()
+
+    def _poll_mouse(self):
+        if not self.isVisible():
+            self._poller.stop()
+            return
+        pressed = self._mouse_down()
+        if pressed and not self._mouse_prev:
+            pos = QCursor.pos()
+            if not self.geometry().contains(pos):
+                self.close()
+                return
+            # 应用没激活时，macOS 会把手一次点击吃掉去激活窗口，控件收不到点击；
+            # 这里自己判定点在哪一行，点中就直接选走。
+            if not self.isActiveWindow():
+                row = self.list.itemAt(self.list.viewport().mapFromGlobal(pos))
+                if row is not None:
+                    self.list.setCurrentRow(self.list.row(row))
+                    self.choose()
+                    return
+        self._mouse_prev = pressed
+
+    def hideEvent(self, event):
+        if self._poller is not None:
+            self._poller.stop()
+        if platform.system() == "Darwin":
+            mac_app_policy(False)
+            self._restore_other_windows()
+            if getattr(self, "_prev_pid", None):
+                try:
+                    _mac_reactivate(self._prev_pid)
+                except Exception:
+                    pass
+        super().hideEvent(event)
+
+    def eventFilter(self, obj, event):
+        if obj is self.search and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key in (Qt.Key_Down, Qt.Key_Up):
+                self.list.setFocus()
+                step = 1 if key == Qt.Key_Down else -1
+                self.list.setCurrentRow(max(0, min(len(self.entries) - 1,
+                                                   self.list.currentRow() + step)))
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self.choose()
+                return True
+            if key == Qt.Key_Escape:
+                self.close()
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.close()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self.choose()
+            return
+        super().keyPressEvent(event)
 
 
 # 首页按钮的悬停说明：直接列出工具内部的页签或主要功能，省得一个个点开找。
@@ -13622,7 +13901,8 @@ class _EventTypeSpec(ctypes.Structure):
 _CARBON_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 
 
-SHORTCUT_ACTIONS = {"capture": "截屏",
+SHORTCUT_ACTIONS = {"clipboard_menu": "剪贴板快选",
+                    "capture": "截屏",
                     "capture_copy": "截屏并自动复制",
                     "paste_image": "贴图", "toggle_pins": "隐藏 / 显示所有贴图",
                     "long_capture": "长截图",
@@ -13631,9 +13911,11 @@ SHORTCUT_ACTIONS = {"capture": "截屏",
 
 def default_shortcuts():
     modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"
-    return {"capture": modifier + "S",
+    # 剪贴板快选占 ⌘⌥V（Ctrl+Alt+V）：粘贴是这里最高频的动作，贴图默认键让位到 P
+    return {"clipboard_menu": modifier + "V",
+            "capture": modifier + "S",
             "capture_copy": modifier + "Shift+S", "long_capture": modifier + "L",
-            "paste_image": modifier + "V", "toggle_pins": modifier + "H",
+            "paste_image": modifier + "P", "toggle_pins": modifier + "H",
             "rain": modifier + "O", "lock": modifier + "K"}
 
 
@@ -13702,6 +13984,10 @@ def load_shortcuts():
                     continue
     except (OSError, ValueError):
         pass
+    # 老配置里「贴图」存的还是旧的默认 ⌘⌥V，会和剪贴板快选撞车：把贴图挪到 P
+    if result.get("clipboard_menu") and result.get("paste_image") == result.get("clipboard_menu"):
+        modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"
+        result["paste_image"] = modifier + "P"
     return result
 
 
@@ -15022,7 +15308,8 @@ class SettingsWindow(QMainWindow):
         scroll.setWidget(body)
         body.setAutoFillBackground(False)
         layout.addWidget(scroll, 1)
-        descriptions = {"rain": "开启 / 关闭桌面文字雨，自动联动防黑屏",
+        descriptions = {"clipboard_menu": "在鼠标位置弹出最近的剪贴板内容，点一条即粘到当前应用",
+                        "rain": "开启 / 关闭桌面文字雨，自动联动防黑屏",
                         "lock": "开启 / 关闭模拟锁屏，挡住桌面同时保持系统不休眠",
                         "capture": "像素取色与本地 OCR，框选后调整与标注，直接复制、保存或贴图",
                         "capture_copy": "框选完成后直接复制，不弹出预览",
@@ -16194,6 +16481,9 @@ class ToolboxWindow(QMainWindow):
         self.init_tray()
         # 剪贴板历史常驻后台记录：窗口不显示也在收，打开工具时直接看
         self.clip_window = ClipboardHistoryWindow()
+        # 剪贴板快选面板：全局快捷键在鼠标位置弹出，复用同一个窗口的采集与复制逻辑
+        self._palette = None
+        self._palette_prev = None
         # 引擎挂在主窗口上：窗口关掉、最小化到托盘后照样按点弹框
         self.reminder_engine = ReminderEngine(load_reminders(), self)
         # 提醒卡片要知道屏幕上有没有锁屏 / 文字雨这类全屏层，别糊在它们上面
@@ -16517,6 +16807,11 @@ class ToolboxWindow(QMainWindow):
         self.hotkey = GlobalHotkey()
         self.hotkey.triggered.connect(self._on_global_hotkey)
         self.hotkey.start()
+        # 记一笔注册结果：快捷键「没反应」时先看这里是被占用还是没注册上
+        write_startup_log("全局快捷键：" + "，".join(
+            "%s=%s%s" % (SHORTCUT_ACTIONS.get(a, a), v or "未设置",
+                         "（失败：%s）" % self.hotkey.errors[a] if a in self.hotkey.errors else "")
+            for a, v in self.hotkey.bindings.items()))
         QApplication.instance().aboutToQuit.connect(self.hotkey.stop)
 
     def _on_global_hotkey(self, action):
@@ -16528,6 +16823,9 @@ class ToolboxWindow(QMainWindow):
             btn = self.toggle_buttons.get("模拟锁屏")
             if btn is not None:
                 btn.setChecked(not btn.isChecked())
+        elif action == "clipboard_menu":
+            _palette_log("收到快捷键")
+            self.show_clipboard_palette()
         elif action == "long_capture":
             self.show_long_shot()
         elif action in ("capture", "capture_copy", "paste_image", "toggle_pins"):
@@ -17078,6 +17376,37 @@ class ToolboxWindow(QMainWindow):
         self.clip_window.raise_()
         self.clip_window.activateWindow()
         self.clip_window.capture_now()
+
+    def show_clipboard_palette(self):
+        """全局快捷键：在鼠标位置弹出剪贴板快选（不激活应用），点一条即粘回刚才的地方。"""
+        if self.clip_window is None:
+            self.clip_window = ClipboardHistoryWindow()
+        self.clip_window.capture_now()
+        if platform.system() == "Darwin":
+            self._palette_prev = _mac_frontmost_pid()
+        else:
+            self._palette_prev = foreground_window()
+        if self._palette is None:
+            self._palette = ClipboardPalette(self.clip_window, self)
+            self._palette.picked.connect(self._paste_history_entry)
+        self._palette._prev_pid = self._palette_prev
+        _palette_log("记录 %d 条，鼠标 %s" % (len(self.clip_window.items), QCursor.pos()))
+        self._palette.popup_at(QCursor.pos())
+        _palette_log("已弹出 visible=%s activeWin=%s" % (
+            self._palette.isVisible(), self._palette.isActiveWindow()))
+
+    def _paste_history_entry(self, entry):
+        _palette_log("选中 %s %s" % (entry.get("kind"), (entry.get("preview") or "")[:40]))
+        paste_entry_to_app(self.clip_window, entry, self._palette_prev, self._paste_result)
+
+    def _paste_result(self, ok):
+        """自动粘贴没成功（多半是缺辅助功能权限）：退化成提示手动按一次。"""
+        _palette_log("粘贴结果 ok=%s" % ok)
+        if ok or self.tray_icon is None:
+            return
+        key = "⌘V" if platform.system() == "Darwin" else "Ctrl+V"
+        self.tray_icon.showMessage("剪贴板快选", "已复制到剪贴板，按 %s 即可粘贴" % key,
+                                    QSystemTrayIcon.Information, 4000)
 
     def show_s3_browser(self):
         """主界面入口：打开 MinIO 对象浏览窗口；配置只在本地，界面里不显示密钥。"""

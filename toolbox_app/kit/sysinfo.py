@@ -260,6 +260,139 @@ def _win_window_titles():
     return titles
 
 
+def _mac_window_titles():
+    """PID -> 该进程最靠前的一个普通窗口标题。
+
+    macOS 没有 ps 能给标题，这里直接问 CoreGraphics 要屏幕上的窗口列表（ctypes，
+    不依赖 pyobjc）。只取 layer==0 的普通窗口，菜单栏图标之类不算。取不到标题
+    一般是没给「屏幕录制」权限，此时返回空字典，进程表该列留空。
+    """
+    try:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    except OSError:  # pragma: no cover - 非 macOS
+        return {}
+
+    utf8 = 0x08000100
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+    cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFArrayGetCount.restype = ctypes.c_long
+    cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+    cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+    cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+    cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+
+    def _key(name):
+        return cf.CFStringCreateWithCString(None, name, utf8)
+
+    def _text(value):
+        if not value:
+            return ""
+        buf = ctypes.create_string_buffer(2048)
+        if cf.CFStringGetCString(value, buf, 2048, utf8):
+            return buf.value.decode("utf-8", "ignore").strip()
+        return ""
+
+    key_pid, key_name = _key(b"kCGWindowOwnerPID"), _key(b"kCGWindowName")
+    key_layer = _key(b"kCGWindowLayer")
+
+    titles = {}
+    try:
+        array = cg.CGWindowListCopyWindowInfo(1, 0)  # OnScreenOnly, kCGNullWindowID
+        if not array:
+            return {}
+        for index in range(cf.CFArrayGetCount(array)):
+            info = cf.CFArrayGetValueAtIndex(array, index)
+            layer = ctypes.c_int64()
+            if not cf.CFNumberGetValue(cf.CFDictionaryGetValue(info, key_layer), 4,
+                                       ctypes.byref(layer)) or layer.value != 0:
+                continue
+            title = _text(cf.CFDictionaryGetValue(info, key_name))
+            if not title:
+                continue
+            pid = ctypes.c_int64()
+            if not cf.CFNumberGetValue(cf.CFDictionaryGetValue(info, key_pid), 4,
+                                       ctypes.byref(pid)):
+                continue
+            titles.setdefault(int(pid.value), title)
+    except Exception:
+        return {}
+    return titles
+
+
+_MAC_AX_CACHE = {"at": 0.0, "titles": {}}
+
+
+def _mac_ax_window_titles():
+    """备用路径：用 System Events 问各前台应用的前窗口标题（需要「辅助功能」权限）。
+
+    很慢（一次 osascript 约 0.5–1 秒），所以结果缓存 15 秒；CGWindowList 被权限
+    挡住时才走这里。
+    """
+    now = time.time()
+    if now - _MAC_AX_CACHE["at"] < 15:
+        return _MAC_AX_CACHE["titles"]
+    script = (
+        'tell application "System Events"\n'
+        '  set out to ""\n'
+        '  repeat with p in (application processes whose background only is false)\n'
+        '    try\n'
+        '      set uid to unix id of p\n'
+        '      set wname to name of front window of p\n'
+        '      set out to out & uid & tab & wname & linefeed\n'
+        '    end try\n'
+        '  end repeat\n'
+        '  return out\n'
+        'end tell'
+    )
+    titles = {}
+    try:
+        raw = subprocess.run(["osascript", "-e", script], capture_output=True,
+                             timeout=8).stdout.decode("utf-8", "ignore")
+        for line in raw.splitlines():
+            if "\t" not in line:
+                continue
+            pid, title = line.split("\t", 1)
+            try:
+                titles[int(pid.strip())] = title.strip()
+            except ValueError:
+                continue
+    except Exception:
+        titles = {}
+    _MAC_AX_CACHE.update({"at": now, "titles": titles})
+    return titles
+
+
+def mac_ax_trusted():
+    """「辅助功能」权限是否已给本应用；只查询不弹窗（绝不主动打扰用户）。"""
+    try:
+        ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/"
+                         "ApplicationServices")
+        ax.AXIsProcessTrusted.restype = ctypes.c_bool
+        ax.AXIsProcessTrusted.argtypes = []
+        return bool(ax.AXIsProcessTrusted())
+    except (OSError, AttributeError):  # pragma: no cover
+        return False
+
+
+def mac_screen_capture_granted():
+    """macOS「屏幕录制」权限是否已给本应用（没给就读不到别的进程的窗口标题）。"""
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        cg.CGPreflightScreenCaptureAccess.argtypes = []
+        return bool(cg.CGPreflightScreenCaptureAccess())
+    except (OSError, AttributeError):  # pragma: no cover - 老系统 / 非 macOS
+        return True
+
+
 def _win_list_processes():
     """用 ctypes 直接问系统要进程表：不用起子进程，也不受 PATH 影响（毫秒级）。"""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -347,6 +480,13 @@ def list_processes():
         else:
             output = subprocess.check_output(["ps", "-axo", "pid=,rss=,comm="],
                                              text=True, errors="ignore")
+            titles = _mac_window_titles()
+            # 只有自己窗口 = 屏幕录制权限没给。此时才考虑辅助功能兜底，且仅在
+            # 用户早就授权过的情况下静默使用，不会弹系统权限框。
+            if len(titles) <= 1 and mac_ax_trusted():
+                fallback = _mac_ax_window_titles()
+                if fallback:
+                    titles = fallback
             for line in output.splitlines():
                 parts = line.split(None, 2)
                 if len(parts) < 3:
@@ -356,7 +496,7 @@ def list_processes():
                 except ValueError:
                     continue
                 rows.append({"pid": pid, "name": short_process_name(parts[2]),
-                             "mem_kb": mem, "title": ""})
+                             "mem_kb": mem, "title": titles.get(pid, "")})
     except Exception:
         pass
     return rows

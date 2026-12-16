@@ -72,7 +72,7 @@ from toolbox_app.constants import (
     APP_VERSION,
     LAUNCHER_BTN_W, LAUNCHER_BTN_H, LAUNCHER_GRID_SPACING,
     TOOL_USAGE_HISTORY_PATH, SEARCH_HISTORY_PATH,
-    SHORTCUTS_PATH, TOOL_RENAMES,
+    SHORTCUTS_PATH, TOOL_RENAMES, JSON_TABS_PATH,
 )
 from toolbox_app.assets import app_asset_path, app_icon
 from toolbox_app.theme import (
@@ -93,7 +93,7 @@ from toolbox_app.natives import (
 )
 from toolbox_app.kit.sysinfo import (
     collect_system_info, get_effective_ip, get_system_stats, human_mem, kill_process,
-    list_processes, process_port_map,
+    list_processes, mac_screen_capture_granted, process_port_map,
 )
 from toolbox_app.kit.textkit import TEXT_OPS, text_stats, _text_escape_param
 from toolbox_app.kit.diffkit import (
@@ -273,10 +273,16 @@ class ProcessManagerWindow(QMainWindow):
         self.tree.setUniformRowHeights(True)
         self.tree.setAlternatingRowColors(True)
         self.tree.setRootIsDecorated(False)
-        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.tree.header().setSectionResizeMode(4, QHeaderView.Stretch)
-        for col in (1, 2, 3):
-            self.tree.header().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        # 列宽全部可拖动（名称/端口/窗口标题经常很长），最后一列自动吃掉剩余宽度
+        header = self.tree.header()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setStretchLastSection(True)
+        self.tree.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        for col, width in enumerate((280, 70, 85, 110)):
+            self.tree.setColumnWidth(col, width)
+        # 双击列之间的分隔线：自动缩到刚好放下该列最长内容
+        header.sectionHandleDoubleClicked.connect(
+            lambda col: self.tree.resizeColumnToContents(col))
         self.tree.setStyleSheet("""
             QTreeWidget { border: 1px solid #D0D0D0; border-radius: 6px; background: #FFFFFF;
                 alternate-background-color: #FAFAFA; font-size: 12px;
@@ -302,13 +308,23 @@ class ProcessManagerWindow(QMainWindow):
         self.tree.setSortingEnabled(False)
         self.tree.clear()
         for proc in rows:
-            self.tree.addTopLevelItem(_ProcessItem(
+            item = _ProcessItem(
                 [proc["name"], str(proc["pid"]), human_mem(proc["mem_kb"]),
-                 proc.get("ports", ""), proc["title"]], proc["pid"], proc["mem_kb"]))
+                 proc.get("ports", ""), proc["title"]], proc["pid"], proc["mem_kb"])
+            for col in (0, 3, 4):          # 长了也看得到：悬停显示全文
+                item.setToolTip(col, item.text(col))
+            self.tree.addTopLevelItem(item)
         self.tree.setSortingEnabled(True)
         self.tree.sortByColumn(2, Qt.DescendingOrder)
         self.kill_btn.setEnabled(True)
-        self.status_label.setText(summary)
+        if platform.system() == "Darwin" and not mac_screen_capture_granted():
+            self.status_label.setText(
+                '%s · <a href="x-apple.systempreferences:com.apple.preference.security'
+                '?Privacy_ScreenCapture" style="color:#1A73E8;">开启「屏幕录制」权限</a>'
+                ' 才能读到窗口标题' % summary)
+            self.status_label.setOpenExternalLinks(True)
+        else:
+            self.status_label.setText(summary)
         self.refilter()
 
     def refilter(self):
@@ -460,7 +476,79 @@ class JsonFormatterWindow(QMainWindow):
         self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
         self._pages = {}
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(600)
+        self._save_timer.timeout.connect(self._save_tabs)
         self.init_ui()
+        self._restore_tabs()
+        self.tabs.currentChanged.connect(lambda _i: self._schedule_save())
+
+
+    # ---------------------------------------------------------------- 标签持久化
+    #
+    # 每个底部标签的标题和输入都写进 ~/.personal_toolbox/json_tabs.json：
+    # 关掉应用、下次点开「JSON 格式化」时，原来的标签和内容原样回来。
+    JSON_TABS_LIMIT = 2 * 1024 * 1024   # 存档上限，超过就只留标题不留正文
+
+    def _schedule_save(self):
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start()
+
+    def _save_tabs(self):
+        tabs = []
+        for index in range(self.tabs.count()):
+            page = self._pages.get(self.tabs.widget(index))
+            if page is None:
+                continue
+            tabs.append({"title": self.tabs.tabText(index),
+                         "text": page["input"].toPlainText()})
+        data = {"tabs": tabs, "current": self.tabs.currentIndex()}
+        payload = json.dumps(data, ensure_ascii=False)
+        if len(payload.encode("utf-8")) > self.JSON_TABS_LIMIT:
+            data = {"tabs": [{"title": t["title"], "text": ""} for t in tabs],
+                    "current": data["current"]}
+            payload = json.dumps(data, ensure_ascii=False)
+        try:
+            _write_text(JSON_TABS_PATH, payload)
+        except OSError:
+            pass
+
+    def _restore_tabs(self):
+        data = {}
+        try:
+            with open(JSON_TABS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        saved = data.get("tabs") if isinstance(data, dict) else None
+        if not isinstance(saved, list) or not saved:
+            return
+        while self.tabs.count():                      # 清掉 init_ui 里那个空标签
+            widget = self.tabs.widget(0)
+            self._pages.pop(widget, None)
+            self.tabs.removeTab(0)
+        for entry in saved:
+            if not isinstance(entry, dict):
+                continue
+            page = self._build_page()
+            title = str(entry.get("title") or self._next_title())
+            index = self.tabs.addTab(page["widget"], title)
+            self.tabs.setTabToolTip(index, "双击标签可以重命名")
+            page["input"].textChanged.connect(self._schedule_save)
+            text = entry.get("text") or ""
+            if text:
+                page["input"].setPlainText(text)
+                self._format_page(page)
+        if not self.tabs.count():
+            self.add_tab()
+        current = data.get("current")
+        if isinstance(current, int) and 0 <= current < self.tabs.count():
+            self.tabs.setCurrentIndex(current)
+
+    def closeEvent(self, event):
+        self._save_tabs()
+        super().closeEvent(event)
 
     def init_ui(self):
         central = QWidget()
@@ -725,7 +813,9 @@ class JsonFormatterWindow(QMainWindow):
         index = self.tabs.addTab(page["widget"], title or self._next_title())
         self.tabs.setTabToolTip(index, "双击标签可以重命名")
         self.tabs.setCurrentIndex(index)
+        page["input"].textChanged.connect(self._schedule_save)
         page["input"].setFocus()
+        self._schedule_save()
         return page
 
     def begin_rename(self, index=None):
@@ -758,6 +848,7 @@ class JsonFormatterWindow(QMainWindow):
                 text = edit.text().strip()
                 if text:
                     self.tabs.setTabText(index, text)
+                    self._schedule_save()
             edit.hide()
             edit.deleteLater()
 
@@ -827,6 +918,7 @@ class JsonFormatterWindow(QMainWindow):
         widget = self.tabs.widget(index)
         self._pages.pop(widget, None)
         self.tabs.removeTab(index)
+        self._schedule_save()
 
     def _page(self):
         page = self._pages.get(self.tabs.currentWidget())
@@ -924,7 +1016,10 @@ class JsonFormatterWindow(QMainWindow):
         page["text"].setPlainText(text)
 
     def do_format(self):
-        page = self._page()
+        self._format_page(self._page())
+
+    def _format_page(self, page):
+        """格式化指定标签的页面（恢复存档时也要能对非当前页生效）。"""
         raw = page["input"].toPlainText().strip()
         if not raw:
             page["tree"].clear()
@@ -936,18 +1031,20 @@ class JsonFormatterWindow(QMainWindow):
         except json.JSONDecodeError as e:
             page["tree"].clear()
             page["formatted"] = ""
-            self._set_plain("JSON 格式错误:\n%s" % e)
+            page["stack"].setCurrentIndex(1)
+            page["text"].setPlainText("JSON 格式错误:\n%s" % e)
             return
         page["formatted"] = json.dumps(parsed, indent=2, ensure_ascii=False)
         self._fill_tree(page["tree"], parsed)
         self._fit_key_column(page["tree"])
         page["stack"].setCurrentIndex(0)
         page["tree"].expandToDepth(1)
-        index = self.tabs.currentIndex()
-        if self.tabs.tabText(index).startswith("JSON "):
+        index = self.tabs.indexOf(page["widget"])
+        if index >= 0 and self.tabs.tabText(index).startswith("JSON "):
             preview = self._preview_title(parsed)
             if preview:
                 self.tabs.setTabText(index, preview)
+                self._schedule_save()
 
     def gen_sample(self):
         sample = json.dumps({

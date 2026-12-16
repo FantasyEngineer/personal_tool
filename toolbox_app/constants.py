@@ -18,6 +18,7 @@ LAUNCHER_GRID_SPACING = 8
 
 HISTORY_LIMIT = 50
 JSON_HISTORY_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "json_history.json")
+JSON_TABS_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "json_tabs.json")
 TOOL_USAGE_HISTORY_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "tool_usage_history.json")
 SEARCH_HISTORY_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "search_history.json")
 SECTION_ORDER_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "section_order.json")

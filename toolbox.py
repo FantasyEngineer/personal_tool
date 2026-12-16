@@ -90,6 +90,7 @@ from toolbox_app.natives import (
     _mac_frontmost_pid, _mac_reactivate, _mac_activate_app,
     mac_input_access, mac_request_post_event_access,
     window_rects_in, window_at, window_show_without_activating,
+    clipboard_sequence,
 )
 from toolbox_app.kit.sysinfo import (
     collect_system_info, get_effective_ip, get_system_stats, human_mem, kill_process,
@@ -467,6 +468,94 @@ class _WrapItemDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _JsonItem(QTreeWidgetItem):
+    """带原始 Python 值的节点。
+
+    setData 存 dict 会被 Qt 转成 QMap（按字典序重排），读回来字段顺序就乱了；
+    所以原始对象直接挂在 Python 属性上，数据角色只放「是否已建子项」这类标记。
+    """
+
+    def __init__(self, strings, value=None):
+        super().__init__(strings)
+        self.value = value
+
+
+class JsonInputEdit(QPlainTextEdit):
+    """JSON 输入框：超大文本只把前面一段交给编辑器，全文单独留在内存里。
+
+    QPlainTextEdit 灌 10MB 文本要 6 秒、20MB 要十几秒，粘一段大 JSON 就等于整窗
+    卡死。所以超过阈值时只显示前 MAX_SHOW 个字符当预览（只读），全文放在
+    raw_full 里，格式化 / 压缩 / 复制都按全文处理，粘贴瞬间不再卡。
+    """
+
+    MAX_SHOW = 60000
+    truncated_changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.raw_full = None
+        self._applying = False
+        # 关掉自动换行：超长单行（压缩过的 JSON 动辄几十万字符）配合自动换行，
+        # Qt 排版会退化成卡死，宁可用横向滚动也不要卡。
+        self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.textChanged.connect(self._on_text_changed)
+
+    def _on_text_changed(self):
+        if not self._applying:
+            self.raw_full = None        # 用户手动改过，截断预览和全文就对不上了
+
+    def full_text(self):
+        return self.raw_full if self.raw_full is not None else self.toPlainText()
+
+    def is_truncated(self):
+        return self.raw_full is not None
+
+    def set_text(self, text):
+        text = text or ""
+        self._applying = True
+        try:
+            if len(text) > self.MAX_SHOW:
+                self.raw_full = text
+                self.setReadOnly(True)
+                super().setPlainText(text[:self.MAX_SHOW])
+            else:
+                self.raw_full = None
+                self.setReadOnly(False)
+                super().setPlainText(text)
+        finally:
+            self._applying = False
+        self.truncated_changed.emit()
+
+    def insertFromMimeData(self, source):
+        import time as _time
+        start = _time.time()
+        text = source.text()            # 跨进程取剪贴板，体积大时这里本身就要花时间
+        read = _time.time() - start
+        if len(text) > self.MAX_SHOW:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self.set_text(text)     # 关键：整段不进文档，避免几秒的卡顿
+            finally:
+                QApplication.restoreOverrideCursor()
+        else:
+            super().insertFromMimeData(source)
+        self._log_paste(len(text), read, _time.time() - start)
+
+    @staticmethod
+    def _log_paste(chars, read_s, total_s):
+        """记一笔粘贴耗时，出问题时能直接看时间花在读剪贴板还是灌文档上。"""
+        import time as _time
+        try:
+            path = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "paste.log")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            line = "%s 字符=%d 读剪贴板=%.2fs 合计=%.2fs\n" % (
+                _time.strftime("%Y-%m-%d %H:%M:%S"), chars, read_s, total_s)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+
+
 class JsonFormatterWindow(QMainWindow):
     """JSON 处理：底部一行是多个标签，每个标签各存一份输入和结果，互不干扰。"""
 
@@ -497,18 +586,23 @@ class JsonFormatterWindow(QMainWindow):
 
     def _save_tabs(self):
         tabs = []
+        chars = 0
         for index in range(self.tabs.count()):
             page = self._pages.get(self.tabs.widget(index))
             if page is None:
                 continue
-            tabs.append({"title": self.tabs.tabText(index),
-                         "text": page["input"].toPlainText()})
-        data = {"tabs": tabs, "current": self.tabs.currentIndex()}
+            edit = page["input"]
+            text = "" if edit.is_truncated() else edit.toPlainText()   # 大文件不存档正文
+            chars += len(text) if text else 10 ** 7
+            tabs.append({"title": self.tabs.tabText(index), "text": text})
+        current = self.tabs.currentIndex()
+        # 先按字符数粗判上限，避免为了判断大小把几十 MB 正文序列化一遍：
+        # 中文按 3 字节估，1M 字符已经超过 2MB 存档预算。
+        if chars > self.JSON_TABS_LIMIT // 2:
+            data = {"tabs": [{"title": t["title"], "text": ""} for t in tabs], "current": current}
+        else:
+            data = {"tabs": tabs, "current": current}
         payload = json.dumps(data, ensure_ascii=False)
-        if len(payload.encode("utf-8")) > self.JSON_TABS_LIMIT:
-            data = {"tabs": [{"title": t["title"], "text": ""} for t in tabs],
-                    "current": data["current"]}
-            payload = json.dumps(data, ensure_ascii=False)
         try:
             _write_text(JSON_TABS_PATH, payload)
         except OSError:
@@ -538,7 +632,7 @@ class JsonFormatterWindow(QMainWindow):
             page["input"].textChanged.connect(self._schedule_save)
             text = entry.get("text") or ""
             if text:
-                page["input"].setPlainText(text)
+                page["input"].set_text(text)
                 self._format_page(page)
         if not self.tabs.count():
             self.add_tab()
@@ -654,7 +748,7 @@ class JsonFormatterWindow(QMainWindow):
         left_header.addWidget(format_btn)
         left_layout.addLayout(left_header)
 
-        input_text = QPlainTextEdit()
+        input_text = JsonInputEdit()
         input_text.setStyleSheet("""
             QPlainTextEdit {
                 border: 1px solid #D0D0D0;
@@ -664,7 +758,14 @@ class JsonFormatterWindow(QMainWindow):
                 font-size: 13px;
             }
         """)
+        big_hint = QLabel()
+        big_hint.setWordWrap(True)
+        big_hint.setStyleSheet("color: #B26A00; font-size: 12px; padding: 0 2px;")
+        big_hint.hide()
+        left_layout.addWidget(big_hint)
         left_layout.addWidget(input_text)
+        input_text.truncated_changed.connect(
+            lambda w=input_text, h=big_hint: self._sync_big_hint(w, h))
 
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
@@ -685,7 +786,7 @@ class JsonFormatterWindow(QMainWindow):
                 border-radius: 4px; font-size: 12px; padding: 0 8px; }
             QPushButton:hover { background: #E0E0E0; }
         """)
-        flat_btn.clicked.connect(lambda: self._page()["tree"].expandAll())
+        flat_btn.clicked.connect(self.expand_all)
         right_header.addWidget(flat_btn)
 
         fold_btn = QPushButton("折叠到第 2 层")
@@ -804,9 +905,24 @@ class JsonFormatterWindow(QMainWindow):
         page_layout.addWidget(splitter)
 
         info = {"widget": page, "input": input_text, "tree": tree, "stack": stack,
-                "text": text_out, "search": search_input, "formatted": ""}
+                "text": text_out, "search": search_input, "formatted": None,
+                "parsed": None, "nodes": 0}
+        tree.itemExpanded.connect(self._on_tree_expanded)
         self._pages[page] = info
         return info
+
+    @staticmethod
+    def _sync_big_hint(edit, hint):
+        """大文本时代替编辑器正文的那条说明，告诉人「看到的不是全部」。"""
+        full = edit.raw_full
+        if full is None:
+            hint.hide()
+            return
+        size = len(full.encode("utf-8")) / 1048576.0
+        hint.setText("内容 %.1f MB，输入框只显示前 %d 个字符作为预览（只读）；"
+                     "格式化、压缩、复制仍按完整内容处理。"
+                     % (size, JsonInputEdit.MAX_SHOW))
+        hint.show()
 
     def add_tab(self, title=None):
         page = self._build_page()
@@ -881,7 +997,7 @@ class JsonFormatterWindow(QMainWindow):
             return
         field = item.text(0)
         shown = item.text(1)
-        node = item.data(0, Qt.UserRole)
+        node = getattr(item, "value", None)
         container = isinstance(node, (dict, list))
         node_json = json.dumps(node, ensure_ascii=False, indent=2) if container else shown
         menu = QMenu(tree)
@@ -931,6 +1047,26 @@ class JsonFormatterWindow(QMainWindow):
         tree.collapseAll()
         tree.expandToDepth(1)
 
+    def expand_all(self):
+        """全部展开：大文档会一次性建出几十万节点，先问一句再动。"""
+        page = self._page()
+        nodes = page.get("nodes") or 0
+        if nodes > self.EXPAND_ALL_WARN:
+            answer = QMessageBox.question(
+                self, "全部展开",
+                "这个文档有 %d 个节点，全部展开需要几秒且占用较多内存。\n只展开需要看的部分会快得多，仍然全部展开吗？"
+                % nodes, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            page["tree"].expandAll()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    EXPAND_ALL_WARN = 50000
+
     def _hint(self, value):
         if isinstance(value, dict):
             return "对象 · %d 个字段" % len(value)
@@ -951,32 +1087,120 @@ class JsonFormatterWindow(QMainWindow):
 
     def _add_node(self, parent, label, value):
         if isinstance(value, (dict, list)):
-            item = QTreeWidgetItem(parent, [label, self._hint(value)])
+            item = _JsonItem([label, self._hint(value)], value)
             item.setForeground(1, QBrush(QColor("#8A8A8A")))
-            item.setData(0, Qt.UserRole, value)
-            self._add_children(item, value)
+            item.setData(0, Qt.UserRole + 1, False)      # 子项还没建
+            parent.addChild(item)
+            if value:                                    # 占位子项：保证有展开三角
+                placeholder = QTreeWidgetItem(item, [""])
+                placeholder.setData(0, Qt.UserRole + 3, True)
         else:
             text, color = self._scalar(value)
-            item = QTreeWidgetItem(parent, [label, text])
+            item = _JsonItem([label, text], value)
             item.setForeground(1, QBrush(QColor(color)))
             item.setToolTip(1, text)
-            item.setData(0, Qt.UserRole, value)
+            parent.addChild(item)
+
+    # 每个容器一次只挂这么多子项，剩下的留一个「还有 N 项」占位。
+    # 大 JSON 直接全量建树是卡死的主因（30 万节点 1.9 秒，几十万节点就是十几秒），
+    # 惰性化之后首次渲染只建可见的那几十个节点。
+    TREE_CHUNK = 800
+
+    def _fill_children(self, item, container, offset=0, upto=None):
+        """挂一批子节点（默认 TREE_CHUNK 个），再放一个「还有 N 项」占位。
+
+        注意别先 list(enumerate(container))：十几万项的数组在分批加载时做这件事，
+        每批都复制一遍全表，搜索定位那种连续加载会直接跑到十几秒。
+        """
+        total = len(container)
+        end = total if upto is not None else min(offset + self.TREE_CHUNK, total)
+        end = min(end, total)
+        if isinstance(container, dict):
+            keys = list(container.keys())[offset:end]
+            for key in keys:
+                self._add_node(item, str(key), container[key])
+        else:
+            for index in range(offset, end):
+                self._add_node(item, "[%d]" % index, container[index])
+        if end < total:
+            more = QTreeWidgetItem(item, ["… 还有 %d 项，展开继续加载" % (total - end), ""])
+            more.setForeground(0, QBrush(QColor("#1A73E8")))
+            more.setData(0, Qt.UserRole + 2, (container, end))
+            more_placeholder = QTreeWidgetItem(more, [""])
+            more_placeholder.setData(0, Qt.UserRole + 3, True)
+
+    def _on_tree_expanded(self, item):
+        """展开时才建子节点；「还有 N 项」占位被展开就再挂下一批。"""
+        tree = item.treeWidget()
+        pending = item.data(0, Qt.UserRole + 2)
+        if pending:
+            container, offset = pending
+            parent = item.parent() or tree.invisibleRootItem()
+            parent.removeChild(item)
+            self._fill_children(parent, container, offset)
+            parent.setExpanded(True)
+            self._schedule_fit(tree)
+            return
+        value = getattr(item, "value", None)
+        if isinstance(value, (dict, list)) and not item.data(0, Qt.UserRole + 1):
+            item.setData(0, Qt.UserRole + 1, True)
+            for index in reversed(range(item.childCount())):
+                child = item.child(index)
+                if child.data(0, Qt.UserRole + 2) or child.data(0, Qt.UserRole + 3):
+                    item.removeChild(child)
+            self._fill_children(item, value, 0)
+            self._schedule_fit(tree)
+
+    def _schedule_fit(self, tree):
+        """列宽自适应要遍历整棵树，展开时可能连着触发几十次，合并成一次。"""
+        if tree is None:
+            return
+        if not hasattr(self, "_fit_timer"):
+            self._fit_timer = QTimer(self)
+            self._fit_timer.setSingleShot(True)
+            self._fit_timer.setInterval(120)
+            self._fit_timer.timeout.connect(self._fit_pending)
+        self._fit_pending_tree = tree
+        self._fit_timer.start()
+
+    def _fit_pending(self):
+        tree = getattr(self, "_fit_pending_tree", None)
+        if tree is not None:
+            self._fit_key_column(tree)
+
+    def _load_until(self, item, container, target):
+        """把容器一次加载到 target 下标（含），搜索定位大数组时用，避免逐批展开。"""
+        total = len(container)
+        for index in reversed(range(item.childCount())):
+            child = item.child(index)
+            if child.data(0, Qt.UserRole + 2) or child.data(0, Qt.UserRole + 3):
+                item.removeChild(child)
+        loaded = item.childCount()
+        end = min(max(target + 1, loaded), total)
+        if end > loaded:
+            self._fill_children(item, container, loaded, upto=end)
+        if end < total:
+            more = QTreeWidgetItem(item, ["… 还有 %d 项，展开继续加载" % (total - end), ""])
+            more.setForeground(0, QBrush(QColor("#1A73E8")))
+            more.setData(0, Qt.UserRole + 2, (container, end))
+            more_placeholder = QTreeWidgetItem(more, [""])
+            more_placeholder.setData(0, Qt.UserRole + 3, True)
 
     def _add_children(self, parent, data):
-        if isinstance(data, dict):
-            for key, value in data.items():
-                self._add_node(parent, str(key), value)
-        elif isinstance(data, list):
-            for i, value in enumerate(data):
-                self._add_node(parent, "[%d]" % i, value)
+        self._fill_children(parent, data, 0)
 
-    def _fill_tree(self, tree, data):
+    def _fill_tree(self, tree, data, page=None):
         tree.clear()
-        root = QTreeWidgetItem(tree, ["$", self._hint(data)])
+        root = _JsonItem(["$", self._hint(data)], data)
         root.setForeground(1, QBrush(QColor("#8A8A8A")))
-        root.setData(0, Qt.UserRole, data)
-        self._add_children(root, data)
-        root.setExpanded(True)
+        tree.addTopLevelItem(root)
+        root.setData(0, Qt.UserRole + 1, False)
+        if data:
+            placeholder = QTreeWidgetItem(root, [""])
+            placeholder.setData(0, Qt.UserRole + 3, True)
+        root.setExpanded(True)          # 触发 itemExpanded，只建第一层
+        if page is not None and page.get("nodes", 0) < 20000:
+            tree.expandToDepth(1)        # 小文档保持原来的两层展开
 
     def _fit_key_column(self, tree):
         """字段列按最深的 key 自适应：层级越深、key 越长，列越宽，避免 key 被挤成竖排。"""
@@ -1020,31 +1244,57 @@ class JsonFormatterWindow(QMainWindow):
 
     def _format_page(self, page):
         """格式化指定标签的页面（恢复存档时也要能对非当前页生效）。"""
-        raw = page["input"].toPlainText().strip()
+        raw = page["input"].full_text().strip()
         if not raw:
             page["tree"].clear()
-            page["formatted"] = ""
+            page["parsed"] = None
+            page["formatted"] = None
+            page["nodes"] = 0
             page["stack"].setCurrentIndex(0)
             return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()          # 先把等待光标画出来，别让人以为死掉
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as e:
-            page["tree"].clear()
-            page["formatted"] = ""
-            page["stack"].setCurrentIndex(1)
-            page["text"].setPlainText("JSON 格式错误:\n%s" % e)
-            return
-        page["formatted"] = json.dumps(parsed, indent=2, ensure_ascii=False)
-        self._fill_tree(page["tree"], parsed)
-        self._fit_key_column(page["tree"])
-        page["stack"].setCurrentIndex(0)
-        page["tree"].expandToDepth(1)
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as e:
+                page["tree"].clear()
+                page["parsed"] = None
+                page["formatted"] = None
+                page["nodes"] = 0
+                page["stack"].setCurrentIndex(1)
+                page["text"].setPlainText("JSON 格式错误:\n%s" % e)
+                return
+            page["parsed"] = parsed
+            page["formatted"] = None          # 缩进全文等到「复制」时再生成，别白算一遍
+            page["nodes"] = self._count_nodes(parsed)
+            self._fill_tree(page["tree"], parsed, page)
+            self._fit_key_column(page["tree"])
+            page["stack"].setCurrentIndex(0)
+        finally:
+            QApplication.restoreOverrideCursor()
         index = self.tabs.indexOf(page["widget"])
         if index >= 0 and self.tabs.tabText(index).startswith("JSON "):
             preview = self._preview_title(parsed)
             if preview:
                 self.tabs.setTabText(index, preview)
                 self._schedule_save()
+
+    @staticmethod
+    def _count_nodes(data, cap=400000):
+        """数节点（带上限），用来判断要不要牺牲默认展开深度。"""
+        total = 0
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            total += 1
+            if total >= cap:
+                return cap
+            if isinstance(node, dict):
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+        return total
 
     def gen_sample(self):
         sample = json.dumps({
@@ -1056,12 +1306,12 @@ class JsonFormatterWindow(QMainWindow):
             "score": 95.5,
             "email": None
         }, indent=2, ensure_ascii=False)
-        self._page()["input"].setPlainText(sample)
+        self._page()["input"].set_text(sample)
         self.do_format()
 
     def do_minify(self):
         page = self._page()
-        raw = page["input"].toPlainText().strip()
+        raw = page["input"].full_text().strip()
         if not raw:
             self._set_plain("")
             return
@@ -1074,7 +1324,7 @@ class JsonFormatterWindow(QMainWindow):
 
     def do_minify_escape(self):
         page = self._page()
-        raw = page["input"].toPlainText().strip()
+        raw = page["input"].full_text().strip()
         if not raw:
             self._set_plain("")
             return
@@ -1088,7 +1338,7 @@ class JsonFormatterWindow(QMainWindow):
 
     def do_escape(self):
         page = self._page()
-        raw = page["input"].toPlainText()
+        raw = page["input"].full_text()
         if not raw:
             self._set_plain("")
             return
@@ -1096,7 +1346,7 @@ class JsonFormatterWindow(QMainWindow):
 
     def do_unescape(self):
         page = self._page()
-        raw = page["input"].toPlainText().strip()
+        raw = page["input"].full_text().strip()
         if not raw:
             self._set_plain("")
             return
@@ -1120,19 +1370,94 @@ class JsonFormatterWindow(QMainWindow):
             '（': '(', '）': ')', '　': ' ',
         }
         page = self._page()
-        text = page["input"].toPlainText()
+        text = page["input"].full_text()
         for cn, en in mapping.items():
             text = text.replace(cn, en)
-        page["input"].setPlainText(text)
+        page["input"].set_text(text)
         self.do_format()
 
     def do_clear(self):
         page = self._page()
-        page["input"].setPlainText("")
+        page["input"].set_text("")
         page["tree"].clear()
         page["text"].setPlainText("")
         page["formatted"] = ""
         page["stack"].setCurrentIndex(0)
+
+    def _search_data(self, data, keyword, limit=200):
+        """在原始数据里找命中节点，返回 [label 路径]；惰性树没建的层级也能搜到。"""
+        found = []
+        stack = [(data, [])]
+        while stack and len(found) < limit:
+            node, path = stack.pop()
+            if isinstance(node, dict):
+                children = [(str(k), v) for k, v in node.items()]
+            elif isinstance(node, list):
+                children = [("[%d]" % i, v) for i, v in enumerate(node)]
+            else:
+                continue
+            for label, value in children:
+                child_path = path + [label]
+                if keyword in label:
+                    found.append(child_path)
+                if isinstance(value, (dict, list)):
+                    stack.append((value, child_path))
+                elif keyword in str(value):
+                    found.append(child_path)
+        return found
+
+    def _expand_more(self, item):
+        """把容器里的「还有 N 项」占位再展开一批，直到全部挂出来。"""
+        while True:
+            more = None
+            for i in range(item.childCount()):
+                child = item.child(i)
+                if child.data(0, Qt.UserRole + 2):
+                    more = child
+                    break
+            if more is None:
+                return
+            more.setExpanded(True)
+
+    def _reveal_path(self, page, path):
+        """按 label 路径把树逐层展开到位，返回最末那个节点。"""
+        tree = page["tree"]
+        item = tree.topLevelItem(0)
+        if item is None:
+            return None
+        item.setExpanded(True)
+        for label in path:
+            found = None
+            for i in range(item.childCount()):
+                child = item.child(i)
+                if not child.data(0, Qt.UserRole + 2) and child.text(0) == label:
+                    found = child
+                    break
+            container = getattr(item, "value", None)
+            if found is None and isinstance(container, (dict, list)) and label.startswith("["):
+                try:
+                    target = int(label[1:-1])
+                except ValueError:
+                    target = None
+                if target is not None and target < len(container):
+                    self._load_until(item, container, target)     # 一次加载到位
+                    for i in range(item.childCount()):
+                        child = item.child(i)
+                        if not child.data(0, Qt.UserRole + 2) and child.text(0) == label:
+                            found = child
+                            break
+            if found is None and isinstance(container, dict) and label in container:
+                self._fill_children(item, container, 0, upto=len(container))
+                for i in range(item.childCount()):
+                    child = item.child(i)
+                    if child.text(0) == label and not child.data(0, Qt.UserRole + 2):
+                        found = child
+                        break
+            if found is None:
+                return None
+            item = found
+            item.setExpanded(True)
+        return item
 
     def _walk(self, tree):
         stack = [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())]
@@ -1167,6 +1492,22 @@ class JsonFormatterWindow(QMainWindow):
             item.setBackground(1, QBrush())
         matches = [item for item in items
                    if keyword in item.text(0) or keyword in item.text(1)]
+        if not matches and page.get("parsed") is not None:
+            # 惰性树只建展开过的节点，命中在更深层时按数据路径展开到位
+            paths = self._search_data(page["parsed"], keyword)
+            target = self._reveal_path(page, paths[0]) if paths else None
+            if target is not None:
+                target.setBackground(0, QBrush(QColor("#FFF3B0")))
+                target.setBackground(1, QBrush(QColor("#FFF3B0")))
+                tree.scrollToItem(target)
+                tree.setCurrentItem(target)
+                QMessageBox.information(
+                    self, "搜索结果",
+                    "命中内容在未展开的层级里，已自动展开到第一处（共找到 %d 处）" % len(paths),
+                    QMessageBox.Ok)
+                return
+            QMessageBox.information(self, "搜索结果", "未找到匹配内容", QMessageBox.Ok)
+            return
         if not matches:
             QMessageBox.information(self, "搜索结果", "未找到匹配内容", QMessageBox.Ok)
             return
@@ -1183,9 +1524,16 @@ class JsonFormatterWindow(QMainWindow):
     def do_copy(self):
         page = self._page()
         if page["stack"].currentIndex() == 0:
-            text = page["formatted"]
+            if page.get("formatted") is None and page.get("parsed") is not None:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                QApplication.processEvents()
+                try:
+                    page["formatted"] = json.dumps(page["parsed"], indent=2, ensure_ascii=False)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            text = page.get("formatted") or ""
         else:
-            text = page["text"].toPlainText() or page["formatted"]
+            text = page["text"].toPlainText() or page.get("formatted") or ""
         if text:
             QApplication.clipboard().setText(text)
             QMessageBox.information(self, "已复制", "已复制到剪贴板", QMessageBox.Ok)
@@ -12191,9 +12539,456 @@ class DateTimeWindow(QMainWindow):
             cells[3].setStyleSheet("color: #E37400; font-size: 12px;")
 
 
+class ClipboardHistoryWindow(QMainWindow):
+    """剪贴板历史：记录复制过的文字和图片，可搜索、预览、一键复制回去。
+
+    macOS 和 Windows 都没有开放「读系统剪贴板历史」的接口，所以只能在工具箱运行
+    期间自己记录（窗口关掉、缩到托盘也在记，因为监听挂在窗口对象上）。记录落盘
+    到 ~/.personal_toolbox/clipboard_history.json，图片与长文本单独存文件。
+    """
+
+    MAX_ITEMS = 300          # 最多保留多少条
+    INLINE_LIMIT = 4000      # 文字超过这个长度就单独存文件，历史索引保持轻量
+    PREVIEW_LIMIT = 200000   # 预览区最多灌这么多字符，再长会拖慢界面
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("剪贴板历史")
+        self.setGeometry(*tool_win_geometry())
+        self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
+        root = os.path.join(os.path.expanduser("~"), ".personal_toolbox")
+        self.data_dir = os.path.join(root, "clipboard")
+        self.index_path = os.path.join(root, "clipboard_history.json")
+        self.items = []          # 最新的在最前面
+        self.rows = []           # 搜索过滤后的下标
+        self._last_key = None
+        self._capturing = False
+        self._pix = None
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(800)
+        self._save_timer.timeout.connect(self.save)
+        self.init_ui()
+        self.load()
+        self.refresh_list()
+        QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
+        self._last_seq = clipboard_sequence()
+        # macOS 上别的程序复制不会发 dataChanged，所以再按变更序号轻量轮询
+        self._poll = QTimer(self)
+        self._poll.setInterval(600)
+        self._poll.timeout.connect(self._poll_sequence)
+        self._poll.start()
+        QTimer.singleShot(400, self.capture_now)   # 打开时先把当前剪贴板收进来
+
+    # ---------- 界面 ----------
+    def init_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(12, 12, 12, 10)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("搜索文字内容")
+        self.search_input.setStyleSheet(_lineedit_style())
+        self.search_input.textChanged.connect(self.refresh_list)
+        self.pause_box = QCheckBox("暂停记录")
+        self.pause_box.setStyleSheet("QCheckBox { color: #5F6368; font-size: 12px; }")
+        clear_btn = QPushButton("清空")
+        clear_btn.setStyleSheet(_secondary_btn())
+        clear_btn.setFixedHeight(28)
+        clear_btn.clicked.connect(self.clear_all)
+        top.addWidget(self.search_input, 1)
+        top.addWidget(self.pause_box)
+        top.addWidget(clear_btn)
+        layout.addLayout(top)
+
+        split = QSplitter(Qt.Horizontal)
+        self.list = QListWidget()
+        self.list.setIconSize(QSize(52, 52))
+        self.list.setUniformItemSizes(False)
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setStyleSheet("""
+            QListWidget { border: 1px solid #E0E0E0; border-radius: 4px; background: #FFFFFF; }
+            QListWidget::item { padding: 6px 8px; border-bottom: 1px solid #F1F1F1; }
+            QListWidget::item:selected { background: #E8F0FE; color: #202124; }
+        """)
+        self.list.currentRowChanged.connect(self.show_preview)
+        self.list.itemDoubleClicked.connect(lambda _item: self.copy_selected())
+        split.addWidget(self.list)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        self.text_view = QPlainTextEdit()
+        self.text_view.setReadOnly(True)
+        self.text_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.text_view.setStyleSheet(_plain_style() + """
+            QPlainTextEdit { font-family: "Menlo", "Consolas", "PingFang SC", monospace;
+                font-size: 12px; background: #FAFAFA; }
+        """)
+        self.image_view = QLabel("选中左侧一条记录查看预览")
+        self.image_view.setAlignment(Qt.AlignCenter)
+        self.image_view.setStyleSheet("border: 1px solid #E0E0E0; border-radius: 4px;"
+                                      " background: #FAFAFA; color: #9AA0A6; font-size: 12px;")
+        self.image_view.setMinimumSize(120, 120)
+        right_layout.addWidget(self.text_view, 1)
+        right_layout.addWidget(self.image_view, 1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([320, 440])
+        layout.addWidget(split, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.info_label = QLabel("")
+        self.info_label.setStyleSheet("color: #9AA0A6; font-size: 12px;")
+        self.info_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        copy_btn = QPushButton("复制到剪贴板")
+        copy_btn.setStyleSheet(_primary_btn())
+        copy_btn.setFixedHeight(30)
+        copy_btn.clicked.connect(self.copy_selected)
+        del_btn = QPushButton("删除这条")
+        del_btn.setStyleSheet(_secondary_btn())
+        del_btn.setFixedHeight(30)
+        del_btn.clicked.connect(self.delete_selected)
+        bottom.addWidget(self.info_label, 1)
+        bottom.addWidget(del_btn)
+        bottom.addWidget(copy_btn)
+        layout.addLayout(bottom)
+        self.show_text_preview(True)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._pix is not None and self.image_view.isVisible():
+            self._fit_image()
+
+    def show_text_preview(self, text_mode):
+        self.text_view.setVisible(text_mode)
+        self.image_view.setVisible(not text_mode)
+
+    def _fit_image(self):
+        if self._pix is None:
+            return
+        area = self.image_view.size() - QSize(8, 8)
+        if area.width() <= 0 or area.height() <= 0:
+            return
+        pix = self._pix
+        if pix.width() > area.width() or pix.height() > area.height():
+            pix = pix.scaled(area, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.image_view.setPixmap(pix)
+
+    # ---------- 记录 ----------
+    def _on_clipboard_changed(self):
+        if self._capturing:
+            return
+        self.capture_now()
+
+    def _poll_sequence(self):
+        if self._capturing or self.pause_box.isChecked():
+            return
+        seq = clipboard_sequence()
+        if seq is None or seq == self._last_seq:
+            return
+        self._last_seq = seq
+        self.capture_now()
+
+    def capture_now(self):
+        """读一次当前剪贴板，是图片或文字就记一条（重复内容会跳过）。"""
+        if self.pause_box.isChecked():
+            return
+        cb = QApplication.clipboard()
+        data = cb.mimeData()
+        if data is None:
+            return
+        self._capturing = True
+        self._last_seq = clipboard_sequence()
+        try:
+            if data.hasImage():
+                img = cb.image()
+                if not img.isNull():
+                    self._add_image(img)
+                    return
+            if data.hasText():
+                self._add_text(data.text())
+        except RuntimeError:
+            pass                              # 剪贴板被别的程序抢走时的瞬间异常
+        finally:
+            self._capturing = False
+
+    def _add_text(self, text):
+        if not text or not text.strip():
+            return
+        digest = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+        if digest == self._last_key:
+            return
+        self._last_key = digest
+        entry = {"kind": "text", "ts": int(time.time()), "size": len(text),
+                 "preview": text[:120]}
+        if len(text) > self.INLINE_LIMIT:
+            entry["file"] = self._write_blob(text, ".txt")
+        else:
+            entry["text"] = text
+        self._push(entry)
+
+    def _add_image(self, img):
+        self._ensure_dir()
+        name = "img_%d_%s.png" % (int(time.time()), uuid.uuid4().hex[:8])
+        path = os.path.join(self.data_dir, name)
+        if not img.save(path, "PNG"):
+            return
+        try:
+            with open(path, "rb") as f:
+                digest = hashlib.sha1(f.read()).hexdigest()
+        except OSError:
+            return
+        if digest == self._last_key:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        self._last_key = digest
+        self._push({"kind": "image", "ts": int(time.time()), "file": name,
+                    "w": img.width(), "h": img.height(),
+                    "size": os.path.getsize(path), "preview": "图片 %d×%d" % (img.width(), img.height())})
+
+    def _write_blob(self, text, ext):
+        self._ensure_dir()
+        name = "txt_%d_%s%s" % (int(time.time()), uuid.uuid4().hex[:8], ext)
+        try:
+            with open(os.path.join(self.data_dir, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError:
+            return ""
+        return name
+
+    def _ensure_dir(self):
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+        except OSError:
+            pass
+
+    def _entry_path(self, entry):
+        return os.path.join(self.data_dir, entry.get("file", ""))
+
+    def entry_text(self, entry):
+        if entry.get("kind") != "text":
+            return ""
+        if entry.get("text") is not None:
+            return entry["text"]
+        name = entry.get("file")
+        if not name:
+            return ""
+        try:
+            with open(self._entry_path(entry), "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def _push(self, entry):
+        self.items.insert(0, entry)
+        dropped = self.items[self.MAX_ITEMS:]
+        del self.items[self.MAX_ITEMS:]
+        for old in dropped:
+            self._drop_files(old)
+        self.refresh_list()
+        if self.rows:
+            self.list.setCurrentRow(0)
+        self._save_timer.start()
+
+    def _drop_files(self, entry):
+        name = entry.get("file")
+        if not name:
+            return
+        try:
+            os.remove(self._entry_path(entry))
+        except OSError:
+            pass
+
+    # ---------- 列表 ----------
+    def refresh_list(self):
+        keyword = self.search_input.text().strip().lower()
+        self.rows = []
+        self.list.blockSignals(True)
+        self.list.clear()
+        for index, entry in enumerate(self.items):
+            hay = (entry.get("preview") or "").lower()
+            if keyword and keyword not in hay:
+                continue
+            self.rows.append(index)
+            stamp = time.localtime(entry.get("ts", 0))
+            when = (time.strftime("%H:%M:%S", stamp) if time.strftime("%Y%m%d", stamp) == time.strftime("%Y%m%d")
+                    else time.strftime("%m-%d %H:%M", stamp))
+            kind = "图片" if entry.get("kind") == "image" else "文字"
+            preview = (entry.get("preview") or "").replace("\n", " ").replace("\r", " ")
+            preview = " ".join(preview.split())
+            if len(preview) > 34:
+                preview = preview[:34] + "…"
+            item = QListWidgetItem("%s  %s  %s" % (when, kind, preview or "（空）"))
+            item.setToolTip((entry.get("preview") or "")[:400])
+            icon = self._entry_icon(entry)
+            if icon is not None:
+                item.setIcon(icon)
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        if self.rows:
+            self.list.setCurrentRow(min(self.list.currentRow() if self.list.currentRow() >= 0 else 0,
+                                       len(self.rows) - 1))
+            self.show_preview(self.list.currentRow())
+        else:
+            self._pix = None
+            self.text_view.setPlainText("")
+            self.image_view.setPixmap(QPixmap())
+            self.image_view.setText("还没有记录。复制一段文字或一张图片就会出现在这里。")
+            self.show_text_preview(False)
+            self.info_label.setText("共 0 条")
+
+    def _entry_icon(self, entry):
+        if entry.get("kind") != "image":
+            return None
+        path = self._entry_path(entry)
+        if not os.path.exists(path):
+            return None
+        pix = QPixmap(path)
+        if pix.isNull():
+            return None
+        return QIcon(pix.scaled(52, 52, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _selected_entry(self):
+        row = self.list.currentRow()
+        if row < 0 or row >= len(self.rows):
+            return None
+        return self.items[self.rows[row]]
+
+    def show_preview(self, row):
+        entry = self._selected_entry()
+        if entry is None:
+            return
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry.get("ts", 0)))
+        size = entry.get("size") or 0
+        if entry.get("kind") == "image":
+            path = self._entry_path(entry)
+            self._pix = QPixmap(path) if os.path.exists(path) else None
+            if self._pix is not None and not self._pix.isNull():
+                self.image_view.setText("")
+                self.show_text_preview(False)
+                self._fit_image()
+            else:
+                self.image_view.setText("图片文件已丢失")
+                self.show_text_preview(False)
+            self.info_label.setText("图片 · %d×%d · %.1f KB · %s · 共 %d 条"
+                                    % (entry.get("w", 0), entry.get("h", 0), size / 1024.0,
+                                       when.replace("-", "/"), len(self.items)))
+            return
+        text = self.entry_text(entry)
+        shown = text[:self.PREVIEW_LIMIT]
+        if len(text) > self.PREVIEW_LIMIT:
+            shown += "\n\n…（预览到 %d 字符，复制时仍按完整内容）" % self.PREVIEW_LIMIT
+        self.text_view.setPlainText(shown)
+        self._pix = None
+        self.show_text_preview(True)
+        self.info_label.setText("文字 · %d 字符 · %s · 共 %d 条"
+                                % (len(text), when.replace("-", "/"), len(self.items)))
+
+    # ---------- 操作 ----------
+    def copy_selected(self):
+        entry = self._selected_entry()
+        if entry is None:
+            QMessageBox.information(self, "剪贴板历史", "先选一条记录。")
+            return
+        cb = QApplication.clipboard()
+        self._capturing = True
+        try:
+            if entry.get("kind") == "image":
+                path = self._entry_path(entry)
+                pix = QPixmap(path) if os.path.exists(path) else QPixmap()
+                if pix.isNull():
+                    QMessageBox.warning(self, "剪贴板历史", "图片文件不存在了。")
+                    return
+                cb.setPixmap(pix)
+                self._last_key = self._file_digest(path)
+            else:
+                text = self.entry_text(entry)
+                if not text:
+                    QMessageBox.warning(self, "剪贴板历史", "这条记录的内容读不到了。")
+                    return
+                cb.setText(text)
+                # 记下这次写的指纹，免得监听又把它当成新内容存一遍
+                self._last_key = hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+        finally:
+            self._capturing = False
+        self.info_label.setText("已复制到剪贴板 · 共 %d 条" % len(self.items))
+
+    @staticmethod
+    def _file_digest(path):
+        try:
+            with open(path, "rb") as f:
+                return hashlib.sha1(f.read()).hexdigest()
+        except OSError:
+            return None
+
+    def delete_selected(self):
+        entry = self._selected_entry()
+        if entry is None:
+            return
+        row = self.list.currentRow()
+        self._drop_files(entry)
+        self.items.remove(entry)
+        self.refresh_list()
+        if self.rows:
+            self.list.setCurrentRow(min(row, len(self.rows) - 1))
+        self._save_timer.start()
+
+    def clear_all(self):
+        if not self.items:
+            return
+        if QMessageBox.question(self, "剪贴板历史", "清空全部 %d 条记录？" % len(self.items),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        for entry in self.items:
+            self._drop_files(entry)
+        self.items = []
+        self.refresh_list()
+        self.save()
+
+    # ---------- 落盘 ----------
+    def load(self):
+        try:
+            with open(self.index_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        entries = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return
+        valid = []
+        for entry in entries[:self.MAX_ITEMS]:
+            if not isinstance(entry, dict) or entry.get("kind") not in ("text", "image"):
+                continue
+            if entry.get("file") and not os.path.exists(self._entry_path(entry)):
+                continue
+            valid.append(entry)
+        self.items = valid
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.index_path), exist_ok=True)
+            payload = json.dumps({"items": self.items}, ensure_ascii=False)
+            _write_text(self.index_path, payload)
+        except (OSError, ValueError):
+            pass
+
+
 # 首页按钮的悬停说明：直接列出工具内部的页签或主要功能，省得一个个点开找。
 TOOL_TIPS = {
     "网络诊断": "页签：Ping 测试 / 路由追踪 / DNS 查询 / 端口扫描 / 网络测速 · 目标地址跨页签同步",
+    "剪贴板历史": "功能：记录复制过的文字和图片 · 搜索 · 预览（文字 / 图片）· 一键复制回去 · 删除 / 清空 · 可暂停记录",
     "进程管理": "功能：进程列表 · 按名称/PID/窗口标题搜索 · 按端口过滤 · 结束进程",
     "配置": "页签：环境变量 / 进程内变量 / Git 配置 / 镜像源 / SSH 密钥 / SSH 主机 / 显示开关",
     "JSON 格式化": "功能：多标签各自独立输入与结果 · 结果可折叠树 · 双击标签重命名 · 结果逐行右键复制 · 压缩 / 转义 / 中文符号转英文",
@@ -12225,6 +13020,10 @@ TOOL_TIPS = {
 
 # 拼音搜索映射：支持输入拼音匹配工具（不增加依赖的轻量方案）
 PINYIN_MAP = {
+    "jiantieban": ["剪贴板历史"],
+    "jiantie": ["剪贴板历史"],
+    "clipboard": ["剪贴板历史"],
+    "niantie": ["剪贴板历史"],
     "jincheng": ["进程管理"],
     "duankou": ["网络诊断"],
     "ping": ["网络诊断"],
@@ -15385,6 +16184,7 @@ class ToolboxWindow(QMainWindow):
         self.adb_window = None
         self.mortgage_window = None
         self.chmod_window = None
+        self.clip_window = None
         self.datetime_window = None
         self.reminder_window = None
         self.section_order_window = None
@@ -15392,6 +16192,8 @@ class ToolboxWindow(QMainWindow):
         self.tray_icon = None
         self.init_ui()
         self.init_tray()
+        # 剪贴板历史常驻后台记录：窗口不显示也在收，打开工具时直接看
+        self.clip_window = ClipboardHistoryWindow()
         # 引擎挂在主窗口上：窗口关掉、最小化到托盘后照样按点弹框
         self.reminder_engine = ReminderEngine(load_reminders(), self)
         # 提醒卡片要知道屏幕上有没有锁屏 / 文字雨这类全屏层，别糊在它们上面
@@ -15491,9 +16293,10 @@ class ToolboxWindow(QMainWindow):
 
         self.create_section("系统与桌面", [
             "网络诊断", "进程管理", "配置", "截图", "长截图", "图片处理",
-            "模拟锁屏", "文字雨", "对象存储"
+            "剪贴板历史", "模拟锁屏", "文字雨", "对象存储"
         ], {
             "网络诊断": self.show_network,
+            "剪贴板历史": self.show_clipboard_history,
             "对象存储": self.show_s3_browser,
             "进程管理": self.show_process_search,
             "配置": self.show_config,
@@ -16267,6 +17070,14 @@ class ToolboxWindow(QMainWindow):
             return
         self.popup = ProcessManagerWindow(self)
         self.popup.show()
+
+    def show_clipboard_history(self):
+        if self.clip_window is None:
+            self.clip_window = ClipboardHistoryWindow()
+        self.clip_window.show()
+        self.clip_window.raise_()
+        self.clip_window.activateWindow()
+        self.clip_window.capture_now()
 
     def show_s3_browser(self):
         """主界面入口：打开 MinIO 对象浏览窗口；配置只在本地，界面里不显示密钥。"""

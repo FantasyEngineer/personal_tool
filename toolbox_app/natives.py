@@ -591,3 +591,38 @@ def window_show_without_activating(widget, keep_back=False):
                 send(window, objc.sel_registerName(b"orderBack:"), None)
         except Exception:
             pass
+
+
+def clipboard_sequence():
+    """剪贴板「变更序号」：系统剪贴板被任何程序改写时都会变。
+
+    macOS 拿到的是 NSPasteboard 的 changeCount，Windows 拿的是
+    GetClipboardSequenceNumber。Qt 在 macOS 上不会为「别的程序复制」发
+    dataChanged，所以剪贴板历史必须自己按这个序号轮询，成本只有一次系统调用。
+    """
+    import platform
+    try:
+        if platform.system() == "Darwin":
+            import ctypes
+            import ctypes.util
+            objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+            ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+            objc.sel_registerName.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            objc.objc_getClass.restype = ctypes.c_void_p
+            objc.objc_getClass.argtypes = [ctypes.c_char_p]
+            send = objc.objc_msgSend
+            send.restype = ctypes.c_void_p
+            send.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            pasteboard = send(objc.objc_getClass(b"NSPasteboard"),
+                              objc.sel_registerName(b"generalPasteboard"))
+            counter = objc.objc_msgSend
+            counter.restype = ctypes.c_long
+            counter.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            return int(counter(pasteboard, objc.sel_registerName(b"changeCount")))
+        if platform.system() == "Windows":
+            import ctypes
+            return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+    except Exception:
+        return None
+    return None

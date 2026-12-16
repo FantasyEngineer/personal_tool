@@ -1,38 +1,38 @@
 {
-  "version": "1.0.75",
-  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/Toolbox-macos.zip",
-  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/Toolbox-windows.zip",
-  "changelog": "v1.0.75: 进程表列宽可调、窗口标题采集、JSON 标签页记忆",
+  "version": "1.0.77",
+  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/Toolbox-macos.zip",
+  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/Toolbox-windows.zip",
+  "changelog": "v1.0.77 剪贴板历史 + JSON 大文本卡顿修复",
   "ocr_runtime": {
-    "version": "1.0.75",
+    "version": "1.0.77",
     "windows": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/ocr-runtime-windows.zip",
-      "sha256": "90343d75ec1a642b4b70b3fa2544e82390276ab966a5f291ef3201ae6387a72a",
-      "size": 96625887
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/ocr-runtime-windows.zip",
+      "sha256": "156d867f4630dd4fc154bb758410179252fd74ffeb0fd47b79c3bb93cf07ad14",
+      "size": 96625886
     },
     "windows_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/ocr-runtime-windows.zip",
-      "sha256": "90343d75ec1a642b4b70b3fa2544e82390276ab966a5f291ef3201ae6387a72a",
-      "size": 96625887
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/ocr-runtime-windows.zip",
+      "sha256": "156d867f4630dd4fc154bb758410179252fd74ffeb0fd47b79c3bb93cf07ad14",
+      "size": 96625886
     },
     "windows_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/ocr-runtime-windows-312.zip",
-      "sha256": "a2d85586c108e249eb1654cd0637c4dfcdd09987df2c4797b50b167d740e7d6d",
-      "size": 96551010
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/ocr-runtime-windows-312.zip",
+      "sha256": "6cf9575efff142275c2b75dbaa5ba8c52a9c8fcc68a6b043d87c8dd23e79f9e1",
+      "size": 96551013
     },
     "macos": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/ocr-runtime-macos.zip",
-      "sha256": "7bf0ecb3890359a41c6421fab97a66b79cf84ba107281c0956dc8e53cfaa7d45",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/ocr-runtime-macos.zip",
+      "sha256": "fdf5d0e35b07bf4399c460fd2e54ed27738be9d7d175b47957c57436ef5cbe07",
       "size": 83252139
     },
     "macos_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/ocr-runtime-macos.zip",
-      "sha256": "7bf0ecb3890359a41c6421fab97a66b79cf84ba107281c0956dc8e53cfaa7d45",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/ocr-runtime-macos.zip",
+      "sha256": "fdf5d0e35b07bf4399c460fd2e54ed27738be9d7d175b47957c57436ef5cbe07",
       "size": 83252139
     },
     "macos_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.75/ocr-runtime-macos-312.zip",
-      "sha256": "a3a7b80ef9c648cf79f4199ba9be3890fa34e4cd24314a21f7e3a215ac3ffd86",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.77/ocr-runtime-macos-312.zip",
+      "sha256": "ed4f90fb4ec515e9cc32bcbb1e3bfa6b8a07a748ff89a6b156d02724a454f483",
       "size": 83240882
     }
   }

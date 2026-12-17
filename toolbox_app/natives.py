@@ -2,6 +2,7 @@
 
 这里只跟操作系统打交道，不放业务逻辑；Qt 仅用于判断当前是否 cocoa 平台。
 """
+import ctypes
 import os
 import platform
 import subprocess
@@ -667,13 +668,32 @@ def simulate_paste():
     return False
 
 
+def _win_user32():
+    """配置好签名的 user32：HWND 是 64 位指针，不设 restype 会被截断成 32 位。"""
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetForegroundWindow.argtypes = []
+    user32.SetForegroundWindow.restype = ctypes.c_bool
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.BringWindowToTop.restype = ctypes.c_bool
+    user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+    user32.ShowWindow.restype = ctypes.c_bool
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.AttachThreadInput.restype = ctypes.c_bool
+    user32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_bool]
+    user32.IsWindow.restype = ctypes.c_bool
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    return user32
+
+
 def foreground_window():
     """Windows：当前前台窗口句柄；弹框后要把焦点还回去。"""
-    import platform
     if platform.system() != "Windows":
         return None
     try:
-        return int(ctypes.windll.user32.GetForegroundWindow()) or None
+        return int(_win_user32().GetForegroundWindow() or 0) or None
     except Exception:
         return None
 
@@ -687,12 +707,14 @@ def activate_window(hwnd):
     if not hwnd:
         return False
     try:
-        user32 = ctypes.windll.user32
+        user32 = _win_user32()
         kernel32 = ctypes.windll.kernel32
         hwnd = int(hwnd)
+        if not user32.IsWindow(hwnd):
+            return False
         user32.ShowWindow(hwnd, 9)          # SW_RESTORE
         user32.BringWindowToTop(hwnd)
-        if int(user32.GetForegroundWindow()) == hwnd:
+        if int(user32.GetForegroundWindow() or 0) == hwnd:
             return True
         foreground = user32.GetForegroundWindow()
         target_thread = user32.GetWindowThreadProcessId(foreground, None)
@@ -703,13 +725,13 @@ def activate_window(hwnd):
         user32.SetForegroundWindow(hwnd)
         if attached:
             user32.AttachThreadInput(current_thread, target_thread, False)
-        if int(user32.GetForegroundWindow()) == hwnd:
+        if int(user32.GetForegroundWindow() or 0) == hwnd:
             return True
         # 仍然没到前台：先按一下 ALT 解除系统的前台锁定，再试一次
         user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 2, 0)
         user32.SetForegroundWindow(hwnd)
-        return int(user32.GetForegroundWindow()) == hwnd
+        return int(user32.GetForegroundWindow() or 0) == hwnd
     except Exception:
         return False
 

@@ -7,32 +7,32 @@
     "version": "1.0.81",
     "windows": {
       "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-windows.zip",
-      "sha256": "e4763d06ef5b3669053fe6b0c7af13e70c921778804b015ad23460514b9e07a3",
+      "sha256": "15502f9689b5405cf3592931a429017d669992cebf8b4de97d1a4c11fcdec9da",
       "size": 96625886
     },
     "windows_3_11": {
       "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-windows.zip",
-      "sha256": "e4763d06ef5b3669053fe6b0c7af13e70c921778804b015ad23460514b9e07a3",
+      "sha256": "15502f9689b5405cf3592931a429017d669992cebf8b4de97d1a4c11fcdec9da",
       "size": 96625886
     },
     "windows_3_12": {
       "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-windows-312.zip",
-      "sha256": "6c92449fbfc7af53e50a792dcac3c2c5dd45d1cf2fcd6a905c7fedfc75d2c72c",
-      "size": 96551010
+      "sha256": "81250df717e802225d2bfdbf6290ae597c615c3d81506704ccfdb9ee53f2f339",
+      "size": 96551013
     },
     "macos": {
       "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-macos.zip",
-      "sha256": "01b5a3af45fb56377f47bbf968c5de06a42b1d48ce13688b3ffc7ac4d2c8e5b3",
+      "sha256": "74e19a829ff37f8bd3e8d22dea58c13ee99325cc2b4dbfb60e53e495c9b1bf4f",
       "size": 83252139
     },
     "macos_3_11": {
       "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-macos.zip",
-      "sha256": "01b5a3af45fb56377f47bbf968c5de06a42b1d48ce13688b3ffc7ac4d2c8e5b3",
+      "sha256": "74e19a829ff37f8bd3e8d22dea58c13ee99325cc2b4dbfb60e53e495c9b1bf4f",
       "size": 83252139
     },
     "macos_3_12": {
       "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-macos-312.zip",
-      "sha256": "960273e240195105cd12470a8030e8baee2df51d019d6f9d0257a2b2e7b960fa",
+      "sha256": "333100436b1042d553ef1363501bcd3d74f350cebdb7b98121b5e09e93ad6a82",
       "size": 83240882
     }
   }

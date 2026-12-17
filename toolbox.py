@@ -13938,9 +13938,10 @@ SHORTCUT_ACTIONS = {"clipboard_menu": "剪贴板快选",
 
 def default_shortcuts():
     modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"
-    paste_modifier = "Meta+Shift+" if platform.system() == "Darwin" else "Ctrl+Shift+"
-    # 剪贴板快选占 ⌘⇧V / Ctrl+Shift+V（跟系统「粘贴」只差一个 Shift，好按也好记）：
-    # 粘贴是这里最高频的动作，贴图默认键让位到 P
+    # Qt 的 PortableText 在 macOS 上把 Control 映射成 Command、Meta 映射成物理 Control，
+    # 所以「⌘⇧V」要写成 Ctrl+Shift+V（Windows 上也正好是 Ctrl+Shift+V）。
+    paste_modifier = "Ctrl+Shift+"
+    # 剪贴板快选占 ⌘⇧V / Ctrl+Shift+V（跟系统「粘贴」只差一个 Shift，好按也好记）
     return {"clipboard_menu": paste_modifier + "V",
             "capture": modifier + "S",
             "capture_copy": modifier + "Shift+S", "long_capture": modifier + "L",
@@ -14015,10 +14016,9 @@ def load_shortcuts():
         pass
     # 剪贴板快选的默认键从 ⌘⌥V / Ctrl+Alt+V 换成 ⌘⇧V / Ctrl+Shift+V：
     # 老配置里存着旧默认值的（自己没改过）跟着换，改过的保持用户的选择
-    old_default = ("Meta+Alt+V" if platform.system() == "Darwin" else "Ctrl+Alt+V")
-    if result.get("clipboard_menu") == old_default:
-        result["clipboard_menu"] = ("Meta+Shift+V" if platform.system() == "Darwin"
-                                    else "Ctrl+Shift+V")
+    old_defaults = ("Meta+Alt+V", "Ctrl+Alt+V", "Meta+Shift+V")
+    if result.get("clipboard_menu") in old_defaults:
+        result["clipboard_menu"] = "Ctrl+Shift+V"
     # 老配置里「贴图」存的还是旧的默认 ⌘⌥V，会和剪贴板快选撞车：把贴图挪到 P
     if result.get("clipboard_menu") and result.get("paste_image") == result.get("clipboard_menu"):
         modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"

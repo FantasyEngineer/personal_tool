@@ -1,38 +1,38 @@
 {
-  "version": "1.0.80",
-  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/Toolbox-macos.zip",
-  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/Toolbox-windows.zip",
-  "changelog": "v1.0.80: 修 Windows 剪贴板快选选中后粘不进原窗口",
+  "version": "1.0.81",
+  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/Toolbox-macos.zip",
+  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/Toolbox-windows.zip",
+  "changelog": "v1.0.81: 剪贴板快选默认快捷键改为 Cmd+Shift+V / Ctrl+Shift+V",
   "ocr_runtime": {
-    "version": "1.0.80",
+    "version": "1.0.81",
     "windows": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/ocr-runtime-windows.zip",
-      "sha256": "215fbefc261bb2f1143caf91a4a54e6eeb0bf6a307ea0f934e207049308ca6e7",
-      "size": 96625884
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-windows.zip",
+      "sha256": "e4763d06ef5b3669053fe6b0c7af13e70c921778804b015ad23460514b9e07a3",
+      "size": 96625886
     },
     "windows_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/ocr-runtime-windows.zip",
-      "sha256": "215fbefc261bb2f1143caf91a4a54e6eeb0bf6a307ea0f934e207049308ca6e7",
-      "size": 96625884
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-windows.zip",
+      "sha256": "e4763d06ef5b3669053fe6b0c7af13e70c921778804b015ad23460514b9e07a3",
+      "size": 96625886
     },
     "windows_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/ocr-runtime-windows-312.zip",
-      "sha256": "9d653aceb287ef601198c195d7168cd36d9c5f9a0dad29ff3d09f1dfb100d137",
-      "size": 96551012
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-windows-312.zip",
+      "sha256": "6c92449fbfc7af53e50a792dcac3c2c5dd45d1cf2fcd6a905c7fedfc75d2c72c",
+      "size": 96551010
     },
     "macos": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/ocr-runtime-macos.zip",
-      "sha256": "2957f4c8841a04888559b091f2262072bd4641d5cb53103a79c8f7224b43d595",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-macos.zip",
+      "sha256": "01b5a3af45fb56377f47bbf968c5de06a42b1d48ce13688b3ffc7ac4d2c8e5b3",
       "size": 83252139
     },
     "macos_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/ocr-runtime-macos.zip",
-      "sha256": "2957f4c8841a04888559b091f2262072bd4641d5cb53103a79c8f7224b43d595",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-macos.zip",
+      "sha256": "01b5a3af45fb56377f47bbf968c5de06a42b1d48ce13688b3ffc7ac4d2c8e5b3",
       "size": 83252139
     },
     "macos_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.80/ocr-runtime-macos-312.zip",
-      "sha256": "18d5e94218ff92e2d08eaa5ae6426f02ddb324f5ecbb1bfbe33d26f9dae5f3f9",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.81/ocr-runtime-macos-312.zip",
+      "sha256": "960273e240195105cd12470a8030e8baee2df51d019d6f9d0257a2b2e7b960fa",
       "size": 83240882
     }
   }

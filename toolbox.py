@@ -14924,43 +14924,64 @@ class SettingsWindow(QMainWindow):
         self.setGeometry(*tool_win_geometry())
         self.resize(660, 590)
         self.setMinimumSize(590, 540)
-        self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
+        self.setStyleSheet("""
+            QMainWindow { background: #FFFFFF; }
+            QScrollBar:vertical { width: 7px; background: transparent; margin: 2px; }
+            QScrollBar::handle:vertical { background: #CAD4E2; border-radius: 3px; min-height: 24px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+        """)
         central = QWidget()
+        central.setStyleSheet("background: #F5F7FB;")
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(20, 18, 20, 16)
-        outer.setSpacing(14)
-        title = QLabel("设置")
-        title.setFont(ui_font(19, 22, bold=True))
-        title.setStyleSheet("color: #202124;")
-        outer.addWidget(title)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(10)
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
         self.tabs.setStyleSheet("""
-            QTabWidget::pane { border: none; border-top: 1px solid #E8EAED; }
-            QTabBar::tab { padding: 10px 22px; color: #697386; font-size: 13px;
-                background: transparent; border-bottom: 2px solid transparent; }
-            QTabBar::tab:selected { color: #1A73E8; border-bottom: 2px solid #1A73E8; }
-            QTabBar::tab:hover { color: #1A73E8; }
+            QTabWidget { background: transparent; }
+            QTabWidget::pane { background: #F5F7FB; border: none; top: -1px; }
+            QTabBar { background: #F5F7FB; border: none; }
+            QTabWidget::tab-bar { alignment: left; }
+            QTabBar::tab { background: #EAF0F8; color: #718096; font-size: 12px;
+                padding: 8px 15px; margin: 0 5px 0 0; border: 1px solid #EAF0F8;
+                border-radius: 8px; min-height: 18px; }
+            QTabBar::tab:selected { background: #FFFFFF; color: #315BE8;
+                border-color: #DFE6F0; }
+            QTabBar::tab:hover:!selected { background: #F1F5FB; color: #315BE8; }
         """)
         outer.addWidget(self.tabs, 1)
         general = QWidget()
+        general.setStyleSheet("background: #FFFFFF; border-radius: 12px;")
         self.tabs.addTab(general, "通用")
-        layout = QVBoxLayout(general)
-        layout.setContentsMargins(0, 16, 0, 0)
-        layout.setSpacing(10)
+        general_outer = QVBoxLayout(general)
+        general_outer.setContentsMargins(0, 14, 0, 0)
+        general_outer.setSpacing(0)
+        general_scroll = QScrollArea()
+        general_scroll.setWidgetResizable(True)
+        general_scroll.setFrameShape(QFrame.NoFrame)
+        general_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        general_content = QWidget()
+        general_content.setStyleSheet("background: #FFFFFF;")
+        layout = QVBoxLayout(general_content)
+        layout.setContentsMargins(16, 14, 16, 24)
+        layout.setSpacing(14)
 
         layout.addWidget(self._group_title("开机自启"))
         self.autostart_check = QCheckBox("开机自动启动工具箱")
+        self.autostart_check.setContentsMargins(14, 0, 0, 0)
         self.autostart_check.setChecked(autostart_status())
         self.autostart_check.toggled.connect(self.on_autostart_toggled)
         layout.addWidget(self.autostart_check)
         self.autostart_status = QLabel("已开启，下次登录生效" if autostart_status() else "未开启")
         self.autostart_status.setWordWrap(True)
+        self.autostart_status.setContentsMargins(14, 0, 0, 0)
         self.autostart_status.setStyleSheet("color: #57606A; font-size: 12px;")
         layout.addWidget(self.autostart_status)
 
         layout.addWidget(self._group_title("防黑屏"))
         self.awake_check = QCheckBox("阻止系统休眠与屏幕关闭")
+        self.awake_check.setContentsMargins(14, 0, 0, 0)
         self.awake_check.setChecked(bool(getattr(self.main, "_awake_on", False)))
         self.awake_check.toggled.connect(self.on_awake_toggled)
         layout.addWidget(self.awake_check)
@@ -14969,11 +14990,13 @@ class SettingsWindow(QMainWindow):
              if platform.system() == "Darwin"
              else "屏幕不会自动变黑，适合演示、跑长任务、看日志。退出应用或取消勾选即恢复。"))
         self.awake_status.setWordWrap(True)
+        self.awake_status.setContentsMargins(14, 0, 0, 0)
         self.awake_status.setStyleSheet("color: #57606A; font-size: 12px;")
         layout.addWidget(self.awake_status)
 
         layout.addWidget(self._group_title("首页排序"))
         sort_row = QHBoxLayout()
+        sort_row.setContentsMargins(14, 0, 0, 0)
         sort_row.setSpacing(8)
         sort_hint = QLabel("调整大类与工具在首页的展示顺序")
         sort_hint.setStyleSheet("color: #57606A; font-size: 12px;")
@@ -14988,6 +15011,7 @@ class SettingsWindow(QMainWindow):
 
         layout.addWidget(self._group_title("缓存目录"))
         cache_row = QHBoxLayout()
+        cache_row.setContentsMargins(14, 0, 0, 0)
         cache_row.setSpacing(8)
         cache_path = QLabel(os.path.join(os.path.expanduser("~"), ".personal_toolbox"))
         cache_path.setStyleSheet("color: #57606A; font-size: 12px;")
@@ -15002,6 +15026,7 @@ class SettingsWindow(QMainWindow):
 
         layout.addWidget(self._group_title("源码仓库"))
         repo_row = QHBoxLayout()
+        repo_row.setContentsMargins(14, 0, 0, 0)
         repo_row.setSpacing(8)
         repo_label = QLabel(self.REPO_URL)
         repo_label.setStyleSheet("color: #57606A; font-size: 12px;")
@@ -15015,6 +15040,8 @@ class SettingsWindow(QMainWindow):
         layout.addLayout(repo_row)
 
         layout.addStretch()
+        general_scroll.setWidget(general_content)
+        general_outer.addWidget(general_scroll)
         self._build_shortcuts_page()
         self._build_ocr_page()
         self._build_s3_page()
@@ -15038,20 +15065,33 @@ class SettingsWindow(QMainWindow):
 
     def _build_s3_page(self):
         page = QWidget()
+        page.setStyleSheet("background: #FFFFFF; border-radius: 12px;")
         self.tabs.addTab(page, "对象存储")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 18, 0, 0)
-        layout.setSpacing(10)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(18, 16, 18, 14)
+        page_layout.setSpacing(10)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setStyleSheet("background: #FFFFFF;")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        scroll.setWidget(content)
+        page_layout.addWidget(scroll, 1)
         layout.addWidget(self._group_title("S3 / MinIO 接入"))
         hint = QLabel("填好 MinIO（本机或局域网）的服务地址与密钥，就能在这个工具箱里上传、浏览文件。\n"
                       "配置保存在 ~/.personal_toolbox/s3_settings.json，密钥以明文存放，只留在本机，别同步到仓库里。")
         hint.setWordWrap(True)
+        hint.setContentsMargins(14, 0, 0, 0)
         hint.setStyleSheet("color: #697386; font-size: 12px;")
         layout.addWidget(hint)
 
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        form.setSpacing(8)
+        form = QVBoxLayout()
+        form.setContentsMargins(14, 0, 0, 0)
+        form.setSpacing(10)
         self.s3_endpoint_edit = QLineEdit()
         self.s3_endpoint_edit.setPlaceholderText("http://192.168.1.12:9000")
         self.s3_region_edit = QLineEdit()
@@ -15064,23 +15104,26 @@ class SettingsWindow(QMainWindow):
         for label, widget in (("服务地址", self.s3_endpoint_edit), ("区域", self.s3_region_edit),
                               ("Access Key", self.s3_key_edit), ("Secret Key", self.s3_secret_edit),
                               ("Bucket", self.s3_bucket_edit)):
-            widget.setMinimumHeight(28)
-            form.addRow(label, widget)
+            form.addWidget(self._settings_field(label, widget))
         layout.addLayout(form)
 
         self.s3_path_style_check = QCheckBox("使用 path-style 寻址（MinIO 默认；虚拟主机风格才取消）")
+        self.s3_path_style_check.setContentsMargins(14, 0, 0, 0)
         self.s3_path_style_check.setChecked(True)
         layout.addWidget(self.s3_path_style_check)
         self.s3_verify_check = QCheckBox("校验 HTTPS 证书（局域网自签证书访问不通时可取消）")
+        self.s3_verify_check.setContentsMargins(14, 0, 0, 0)
         self.s3_verify_check.setChecked(True)
         layout.addWidget(self.s3_verify_check)
 
         self.s3_feedback = QLabel("")
         self.s3_feedback.setWordWrap(True)
+        self.s3_feedback.setContentsMargins(14, 0, 0, 0)
         self.s3_feedback.setStyleSheet("color: #697386; font-size: 12px;")
         layout.addWidget(self.s3_feedback)
 
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(14, 0, 0, 0)
         buttons.setSpacing(8)
         test_btn = QPushButton("测试连接")
         test_btn.setFixedSize(96, 30)
@@ -15101,8 +15144,8 @@ class SettingsWindow(QMainWindow):
         save.setCursor(QCursor(Qt.PointingHandCursor))
         save.clicked.connect(self._save_s3)
         buttons.addWidget(save)
-        layout.addLayout(buttons)
         layout.addStretch()
+        page_layout.addLayout(buttons)
         self._load_s3()
 
     def _current_s3_settings(self):
@@ -15160,14 +15203,27 @@ class SettingsWindow(QMainWindow):
 
     def _build_ocr_page(self):
         page = QWidget()
+        page.setStyleSheet("background: #FFFFFF; border-radius: 12px;")
         self.tabs.addTab(page, "文字识别")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 18, 0, 0)
-        layout.setSpacing(10)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(18, 16, 18, 14)
+        page_layout.setSpacing(10)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setStyleSheet("background: #FFFFFF;")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        scroll.setWidget(content)
+        page_layout.addWidget(scroll, 1)
         layout.addWidget(self._group_title("识别引擎"))
         hint = QLabel("截图识别只使用下面选中的那一个引擎：不自动降级，也不会在识别过程中下载任何东西。\n"
                       "选中的引擎缺少运行库或接口参数时，识别会直接报错并提示回到这里处理。")
         hint.setWordWrap(True)
+        hint.setContentsMargins(14, 0, 0, 0)
         hint.setStyleSheet("color: #697386; font-size: 12px;")
         layout.addWidget(hint)
 
@@ -15176,6 +15232,7 @@ class SettingsWindow(QMainWindow):
         self.ocr_rapidocr_radio = QRadioButton("本地：RapidOCR 离线引擎（需先下载运行库，约 100 MB）")
         self.ocr_llm_radio = QRadioButton("大模型识别（需填写接口地址 / API Key / 模型，按调用计费）")
         for radio in (self.ocr_system_radio, self.ocr_rapidocr_radio, self.ocr_llm_radio):
+            radio.setContentsMargins(14, 0, 0, 0)
             radio.setCursor(QCursor(Qt.PointingHandCursor))
             self.ocr_mode_group.addButton(radio)
             radio.toggled.connect(self._refresh_ocr_source)
@@ -15184,7 +15241,7 @@ class SettingsWindow(QMainWindow):
 
         local_box = QWidget()
         local_row = QHBoxLayout(local_box)
-        local_row.setContentsMargins(24, 0, 0, 0)
+        local_row.setContentsMargins(14, 0, 0, 0)
         local_row.setSpacing(8)
         self.ocr_local_state = QLabel()
         self.ocr_local_state.setWordWrap(True)
@@ -15201,14 +15258,10 @@ class SettingsWindow(QMainWindow):
         layout.addWidget(self.ocr_llm_radio)
         llm_box = QWidget()
         llm_layout = QVBoxLayout(llm_box)
-        llm_layout.setContentsMargins(24, 2, 0, 2)
+        llm_layout.setContentsMargins(14, 2, 4, 2)
         llm_layout.setSpacing(8)
-        form = QFormLayout()
-        form.setSpacing(10)
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        field_style = ("QLineEdit { background: white; border: 1px solid #D6DEE8; border-radius: 6px;"
-                       " padding: 7px 9px; font-size: 13px; }"
-                       "QLineEdit:focus { border: 1px solid #1A73E8; }")
+        form = QVBoxLayout()
+        form.setSpacing(8)
         self.ocr_base_edit = QLineEdit()
         self.ocr_base_edit.setPlaceholderText("https://api.openai.com/v1")
         self.ocr_key_edit = QLineEdit()
@@ -15217,11 +15270,10 @@ class SettingsWindow(QMainWindow):
         self.ocr_model_edit = QLineEdit()
         self.ocr_model_edit.setPlaceholderText("gpt-4o-mini")
         for edit in (self.ocr_base_edit, self.ocr_key_edit, self.ocr_model_edit):
-            edit.setStyleSheet(field_style)
             edit.textChanged.connect(self._refresh_ocr_source)
-        form.addRow("接口地址", self.ocr_base_edit)
-        form.addRow("API Key", self.ocr_key_edit)
-        form.addRow("模型", self.ocr_model_edit)
+        form.addWidget(self._settings_field("接口地址", self.ocr_base_edit))
+        form.addWidget(self._settings_field("API Key", self.ocr_key_edit))
+        form.addWidget(self._settings_field("模型", self.ocr_model_edit))
         llm_layout.addLayout(form)
         self.ocr_llm_state = QLabel()
         self.ocr_llm_state.setWordWrap(True)
@@ -15232,15 +15284,18 @@ class SettingsWindow(QMainWindow):
         layout.addWidget(self._group_title("识别结果"))
         self.ocr_source_label = QLabel("当前使用：系统 OCR")
         self.ocr_source_label.setWordWrap(True)
+        self.ocr_source_label.setContentsMargins(14, 0, 0, 0)
         self.ocr_source_label.setStyleSheet("color: #57606A; font-size: 12px;")
         layout.addWidget(self.ocr_source_label)
 
         self.ocr_feedback = QLabel()
         self.ocr_feedback.setWordWrap(True)
+        self.ocr_feedback.setContentsMargins(14, 0, 0, 0)
         self.ocr_feedback.setStyleSheet("color: #697386; font-size: 12px;")
         layout.addWidget(self.ocr_feedback)
 
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(14, 0, 0, 0)
         buttons.addStretch()
         save = QPushButton("保存识别设置")
         save.setFixedSize(112, 32)
@@ -15248,7 +15303,7 @@ class SettingsWindow(QMainWindow):
         save.setCursor(QCursor(Qt.PointingHandCursor))
         save.clicked.connect(self._save_ocr)
         buttons.addWidget(save)
-        layout.addLayout(buttons)
+        page_layout.addLayout(buttons)
         layout.addStretch()
         self._load_ocr()
 
@@ -15356,14 +15411,16 @@ class SettingsWindow(QMainWindow):
 
     def _build_shortcuts_page(self):
         page = QWidget()
+        page.setStyleSheet("background: #FFFFFF; border-radius: 12px;")
         self.tabs.addTab(page, "快捷键")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 18, 0, 0)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
         heading = self._group_title("全局快捷键")
         layout.addWidget(heading)
         hint = QLabel("工具箱运行时，在其他应用中也可使用。点击输入框，直接按下新的组合键。")
         hint.setWordWrap(True)
+        hint.setContentsMargins(14, 0, 0, 0)
         hint.setStyleSheet("color: #697386; font-size: 12px;")
         layout.addWidget(hint)
         self.shortcut_edits = {}
@@ -15401,10 +15458,12 @@ class SettingsWindow(QMainWindow):
             text.addWidget(self._group_title(name))
             description = QLabel(descriptions.get(action, name))
             description.setWordWrap(True)
+            description.setContentsMargins(14, 0, 0, 0)
             description.setStyleSheet("color: #697386; font-size: 11px;")
             text.addWidget(description)
             state = QLabel()
             state.setWordWrap(True)
+            state.setContentsMargins(14, 0, 0, 0)
             text.addWidget(state)
             self.shortcut_states[action] = state
             row.addLayout(text, 1)
@@ -15525,8 +15584,28 @@ class SettingsWindow(QMainWindow):
     def _group_title(self, text):
         lb = QLabel(text)
         lb.setFont(ui_font(13, 14, bold=True))
-        lb.setStyleSheet("color: #222222;")
+        lb.setProperty("settingHeading", True)
+        lb.setStyleSheet("QLabel { color: #31435F; background: transparent; border-left: 3px solid #315BE8; padding-left: 8px; }")
         return lb
+
+    def _settings_field(self, label, editor):
+        field = QWidget()
+        field.setStyleSheet("background: transparent;")
+        column = QVBoxLayout(field)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(5)
+        caption = QLabel(label)
+        caption.setStyleSheet("color: #52627A; font-size: 12px; background: transparent;")
+        editor.setMinimumHeight(34)
+        editor.setStyleSheet("""
+            QLineEdit { background: #F7F9FC; color: #263449; border: 1px solid #C8D4E3;
+                border-radius: 8px; padding: 6px 10px; selection-background-color: #315BE8; }
+            QLineEdit:focus { background: #FFFFFF; border: 1px solid #315BE8; }
+            QLineEdit:disabled { background: #F1F4F8; color: #718096; border: 1px solid #C8D4E3; }
+        """)
+        column.addWidget(caption)
+        column.addWidget(editor)
+        return field
 
     def on_autostart_toggled(self, checked):
         try:
@@ -16511,7 +16590,7 @@ class ToolboxWindow(QMainWindow):
         self._mem_text_full = None
         self._mem_text_short = None
         self._narrow_adapting = False
-        self.setStyleSheet("QMainWindow { background: #F6F8FC; }")
+        self.setStyleSheet("QMainWindow { background: #F5F7FB; }")
         self.ip, self.mac, self.adapter = get_effective_ip()
         self.popup = None
         self.data_format_window = None
@@ -16571,17 +16650,17 @@ class ToolboxWindow(QMainWindow):
         self._main_layout = main_layout
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("搜索工具、功能或拼音 · 唯一结果按 Enter 打开")
+        self.search_input.setPlaceholderText("搜索工具、功能或拼音")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setFixedHeight(40)
+        self.search_input.setFixedHeight(42)
         # 允许压到很窄：窄窗时搜索框跟着缩短，文字被裁掉也不顶住窗口
         self.search_input.setMinimumWidth(0)
         self.search_input.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.search_input.setStyleSheet("""
             QLineEdit { background: #FFFFFF; color: #263449; font-size: 13px;
-                border: 1px solid #DAE2ED; border-radius: 8px; padding: 0 12px; }
-            QLineEdit:hover { border-color: #BCCBE0; }
-            QLineEdit:focus { border-color: #1A73E8; }
+                border: 1px solid #DFE6F0; border-radius: 11px; padding: 0 13px; }
+            QLineEdit:hover { border-color: #C6D3E5; }
+            QLineEdit:focus { border-color: #315BE8; }
         """)
         self.search_input.textChanged.connect(self.filter_tools)
         self.search_input.returnPressed.connect(self.open_single_match)
@@ -16600,7 +16679,7 @@ class ToolboxWindow(QMainWindow):
         self.history_widget.setFixedHeight(76)
         self.history_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.history_widget.setStyleSheet(
-            "QWidget#historyPanel { background: #FFFFFF; border: 1px solid #E4EAF2; border-radius: 10px; }")
+            "QWidget#historyPanel { background: #FFFFFF; border: 1px solid #DFE6F0; border-radius: 12px; }")
         history_layout = QVBoxLayout(self.history_widget)
         # 内边距与工具卡片一致，tab 和胶囊对齐卡片内标题的缩进
         history_layout.setContentsMargins(14, 8, 14, 8)
@@ -16652,6 +16731,7 @@ class ToolboxWindow(QMainWindow):
         self._awake_on = False  # 防黑屏状态（入口已移到「设置 → 防黑屏」）
         self.all_buttons = {}  # 存储按钮引用用于搜索过滤
         self.sections = []  # 存储 (section_widget, [button_texts]) 用于搜索时隐藏空分类
+        self._section_counts = {}
         self._tool_callbacks = {}
 
         self.create_section("系统与桌面", [
@@ -16756,7 +16836,7 @@ class ToolboxWindow(QMainWindow):
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
         """)
         scroll.viewport().setObjectName("launcherViewport")
-        scroll.viewport().setStyleSheet("QWidget#launcherViewport { background: #F6F8FC; }")
+        scroll.viewport().setStyleSheet("QWidget#launcherViewport { background: #F5F7FB; }")
         scroll.setWidget(content_area)
         content_area.setAutoFillBackground(False)
         # 顶部渐隐：仅当内容真正向上滚动时才淡出顶端，静止时标题完全可见
@@ -17093,18 +17173,31 @@ class ToolboxWindow(QMainWindow):
         toggle_callbacks = toggle_callbacks or {}
         section = QFrame()
         section.setObjectName("toolSection")
-        section.setStyleSheet("QFrame#toolSection { background: #FFFFFF; border: 1px solid #E4EAF2; border-radius: 10px; }")
+        section.setStyleSheet("QFrame#toolSection { background: #FFFFFF; border: 1px solid #DFE6F0; border-radius: 12px; }")
         policy = section.sizePolicy()
         policy.setHeightForWidth(True)  # 换行后高度跟着行数长
         section.setSizePolicy(policy)
         layout = QVBoxLayout(section)
         layout.setContentsMargins(14, 12, 14, 14)
-        layout.setSpacing(10)
+        layout.setSpacing(9)
 
+        heading = QHBoxLayout()
+        heading.setSpacing(8)
+        marker = QFrame()
+        marker.setFixedSize(3, 16)
+        marker.setStyleSheet("QFrame { background: #315BE8; border: none; border-radius: 1px; }")
+        heading.addWidget(marker)
         title_label = QLabel(title)
         title_label.setFont(ui_font(12, 13, bold=True))
-        title_label.setStyleSheet("color: #53657E;")
-        layout.addWidget(title_label)
+        title_label.setStyleSheet("color: #31435F; background: transparent;")
+        heading.addWidget(title_label)
+        heading.addStretch()
+        count_label = QLabel("%d 项" % len(buttons))
+        count_label.setFont(ui_font(9, 10))
+        count_label.setStyleSheet("color: #9AA7B8; background: transparent;")
+        heading.addWidget(count_label)
+        self._section_counts[title] = count_label
+        layout.addLayout(heading)
 
         btn_layout = FlowLayout(spacing=LAUNCHER_GRID_SPACING)
 
@@ -17121,20 +17214,20 @@ class ToolboxWindow(QMainWindow):
                 QPushButton {
                     color: #33435A;
                     background: #F8FAFD;
-                    border: 1px solid #E8EDF5;
-                    border-radius: 6px;
+                    border: 1px solid #E5EBF4;
+                    border-radius: 8px;
                     font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
                     font-size: __FS__px;
                     font-weight: normal;
                     padding: 0 8px;
                 }
                 QPushButton:hover {
-                    background: #F0F6FF;
-                    border-color: #1A73E8;
-                    color: #1A73E8;
+                    background: #F0F5FF;
+                    border-color: #315BE8;
+                    color: #315BE8;
                 }
                 QPushButton:pressed {
-                    background: #E3EDFC;
+                    background: #E7EEFF;
                 }
             """.replace("__FS__", "13" if platform.system() == "Windows" else "12")
             )
@@ -17143,8 +17236,8 @@ class ToolboxWindow(QMainWindow):
                 btn.setStyleSheet(btn.styleSheet() + """
                 QPushButton:checked {
                     color: #FFFFFF;
-                    background: #1A73E8;
-                    border-color: #1A73E8;
+                    background: #315BE8;
+                    border-color: #315BE8;
                 }
                 QPushButton:checked:hover {
                     background: #1666CE;
@@ -17903,6 +17996,8 @@ class ToolboxWindow(QMainWindow):
 
             # 历史面板的表头（两个 tab + 全部）比 220 还宽，再窄就把它收起来
             self.history_widget.setVisible(width >= 220)
+            for count_label in self._section_counts.values():
+                count_label.setVisible(width >= 220)
         finally:
             self._narrow_adapting = False
 

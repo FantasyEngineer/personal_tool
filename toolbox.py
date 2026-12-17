@@ -687,12 +687,19 @@ class JsonFormatterWindow(QMainWindow):
                 border-bottom-left-radius: 4px; border-bottom-right-radius: 4px; }
             QTabBar::tab:selected { background: #FFFFFF; color: #1A73E8; font-weight: bold; }
             QTabBar::tab:hover { color: #1A73E8; }
+            QTabBar::close-button { subcontrol-position: right center; margin: 0 2px 0 2px; }
+            QTabBar::close-button:hover { background: #FFE3E3; border-radius: 3px; }
         """)
         self.tabs.tabCloseRequested.connect(self.close_tab)
 
         # 标签栏空白处一点就新建一个标签，不用再摆一个“新建”按钮。
         tab_bar = BlankClickTabBar(self.tabs)
         self.tabs.setTabBar(tab_bar)
+        # setTabBar 会换掉整个标签栏，先前设的「可关闭」会丢，必须在这之后再设一次，
+        # 否则底部的标签既没有 ×，右键也没有关闭入口。
+        tab_bar.setTabsClosable(True)
+        tab_bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        tab_bar.customContextMenuRequested.connect(self.show_tab_menu)
         tab_bar.blank_clicked.connect(self.add_tab)
         tab_bar.tabBarDoubleClicked.connect(self.begin_rename)
         # 标签栏本身只有标签那么宽，右侧那一截空白属于 QTabWidget，
@@ -1029,12 +1036,43 @@ class JsonFormatterWindow(QMainWindow):
         return "JSON %d" % number
 
     def close_tab(self, index):
-        if self.tabs.count() <= 1:
+        """关掉一个标签；关到最后一个时留一个空白标签，窗口不会变成空的。"""
+        if index is None or index < 0 or index >= self.tabs.count():
             return
         widget = self.tabs.widget(index)
         self._pages.pop(widget, None)
         self.tabs.removeTab(index)
+        if widget is not None:
+            widget.deleteLater()
+        if not self.tabs.count():
+            self.add_tab()
         self._schedule_save()
+
+    def close_other_tabs(self, keep_index):
+        for index in range(self.tabs.count() - 1, -1, -1):
+            if index != keep_index:
+                self.close_tab(index)
+                if index < keep_index:
+                    keep_index -= 1
+
+    def show_tab_menu(self, pos):
+        """底部标签右键：新建、重命名、关闭这一个 / 关闭其他 / 全部关闭。"""
+        bar = self.tabs.tabBar()
+        index = bar.tabAt(pos)
+        menu = QMenu(self)
+        menu.addAction("新建标签", self.add_tab)
+        if index >= 0:
+            menu.addSeparator()
+            menu.addAction("重命名", lambda: self.begin_rename(index))
+            menu.addAction("关闭", lambda: self.close_tab(index))
+            if self.tabs.count() > 1:
+                menu.addAction("关闭其他标签", lambda: self.close_other_tabs(index))
+            menu.addAction("全部关闭", self.close_all_tabs)
+        menu.exec_(bar.mapToGlobal(pos))
+
+    def close_all_tabs(self):
+        for index in range(self.tabs.count() - 1, -1, -1):
+            self.close_tab(index)
 
     def _page(self):
         page = self._pages.get(self.tabs.currentWidget())

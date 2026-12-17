@@ -679,14 +679,37 @@ def foreground_window():
 
 
 def activate_window(hwnd):
-    """Windows：把指定窗口拉回前台。"""
+    """Windows：把指定窗口拉回前台，返回是否真的抢到了前台。
+
+    单独调 SetForegroundWindow 在后台进程里经常被系统拦掉（返回 True 但窗口没
+    到前台），必须 AttachThreadInput 挂到当前前台线程上再设置，最后校验一次。
+    """
     if not hwnd:
         return False
     try:
         user32 = ctypes.windll.user32
-        user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        kernel32 = ctypes.windll.kernel32
+        hwnd = int(hwnd)
+        user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+        user32.BringWindowToTop(hwnd)
+        if int(user32.GetForegroundWindow()) == hwnd:
+            return True
+        foreground = user32.GetForegroundWindow()
+        target_thread = user32.GetWindowThreadProcessId(foreground, None)
+        current_thread = kernel32.GetCurrentThreadId()
+        attached = False
+        if target_thread and target_thread != current_thread:
+            attached = bool(user32.AttachThreadInput(current_thread, target_thread, True))
         user32.SetForegroundWindow(hwnd)
-        return True
+        if attached:
+            user32.AttachThreadInput(current_thread, target_thread, False)
+        if int(user32.GetForegroundWindow()) == hwnd:
+            return True
+        # 仍然没到前台：先按一下 ALT 解除系统的前台锁定，再试一次
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(hwnd)
+        return int(user32.GetForegroundWindow()) == hwnd
     except Exception:
         return False
 

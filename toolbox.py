@@ -13009,17 +13009,34 @@ def paste_entry_to_app(history, entry, prev_target=None, on_result=None):
     """把快选出来的条目写回剪贴板并粘贴到刚才的应用；复制失败返回 False。"""
     if not history.copy_entry(entry, quiet=True):
         return False
+    activated = True
     if prev_target:
         try:
             if platform.system() == "Darwin":
                 _mac_reactivate(prev_target)
             elif platform.system() == "Windows":
-                activate_window(prev_target)
+                activated = activate_window(prev_target)
+                _palette_log("激活目标 ok=%s hwnd=%s" % (activated, prev_target))
         except Exception:
-            pass
+            activated = False
 
     def _send():
-        ok = simulate_paste()
+        ok = False
+        if platform.system() == "Windows":
+            # 抢前台可能被系统拦一次，发 Ctrl+V 前再确认一遍，避免粘到别的应用里
+            if not activated and prev_target:
+                activated_retry = activate_window(prev_target)
+                _palette_log("重试激活 ok=%s" % activated_retry)
+                if activated_retry:
+                    ok = bool(simulate_paste())
+            else:
+                ok = bool(simulate_paste())
+            try:
+                _palette_log("粘贴后前台 hwnd=%s 目标=%s" % (foreground_window(), prev_target))
+            except Exception:
+                pass
+        else:
+            ok = bool(simulate_paste())
         if on_result is not None:
             on_result(bool(ok))
 
@@ -13045,6 +13062,8 @@ class ClipboardPalette(QDialog):
         self._cg = None
         self._mouse_prev = False
         self._poller = None
+        self._picking = False
+        self._hidden_windows = []
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setFixedWidth(380)
@@ -13118,6 +13137,7 @@ class ClipboardPalette(QDialog):
                           if self.entries else "没有匹配的记录 · 点面板外收起")
 
     def popup_at(self, pos):
+        self._picking = False
         self.search.clear()
         self._fill()
         self.adjustSize()
@@ -13161,6 +13181,14 @@ class ClipboardPalette(QDialog):
         except Exception:
             self._hidden_windows = []
 
+    def _restore_later(self):
+        if getattr(self, "_prev_pid", None):
+            try:
+                _mac_reactivate(self._prev_pid)
+            except Exception:
+                pass
+        QTimer.singleShot(80, self._restore_other_windows)
+
     def _restore_other_windows(self):
         windows = getattr(self, "_hidden_windows", None) or []
         self._hidden_windows = []
@@ -13185,6 +13213,7 @@ class ClipboardPalette(QDialog):
         if row < 0 or row >= len(self.entries):
             return
         entry = self.entries[row]
+        self._picking = True
         self.hide()
         self.picked.emit(entry)
 
@@ -13228,12 +13257,10 @@ class ClipboardPalette(QDialog):
             self._poller.stop()
         if platform.system() == "Darwin":
             mac_app_policy(False)
-            self._restore_other_windows()
-            if getattr(self, "_prev_pid", None):
-                try:
-                    _mac_reactivate(self._prev_pid)
-                except Exception:
-                    pass
+            if not getattr(self, "_picking", False):
+                # 没选中就收起：先把焦点还给原应用，再把临时收起的窗口放回来，
+                # 否则工具箱会把焦点抢回去，看起来像「点了没反应」。
+                QTimer.singleShot(80, self._restore_later)
         super().hideEvent(event)
 
     def eventFilter(self, obj, event):
@@ -17402,6 +17429,8 @@ class ToolboxWindow(QMainWindow):
     def _paste_result(self, ok):
         """自动粘贴没成功（多半是缺辅助功能权限）：退化成提示手动按一次。"""
         _palette_log("粘贴结果 ok=%s" % ok)
+        if platform.system() == "Darwin" and self._palette is not None:
+            QTimer.singleShot(250, self._palette._restore_other_windows)
         if ok or self.tray_icon is None:
             return
         key = "⌘V" if platform.system() == "Darwin" else "Ctrl+V"
@@ -19090,6 +19119,10 @@ if __name__ == "__main__":
             try:
                 post_ok = mac_input_access()[0]
                 write_startup_log("权限：合成键鼠=%s" % ("已授权" if post_ok else "未授权"))
+                if not post_ok:
+                    # 没权限时剪贴板快选「自动粘贴」发不出去，主动申请一次，
+                    # 让应用出现在 系统设置 › 隐私与安全性 › 辅助功能 列表里
+                    mac_request_post_event_access()
             except Exception:
                 pass
         if sys.platform == "darwin":

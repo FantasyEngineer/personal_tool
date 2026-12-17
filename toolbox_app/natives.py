@@ -685,6 +685,8 @@ def _win_user32():
     user32.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_bool]
     user32.IsWindow.restype = ctypes.c_bool
     user32.IsWindow.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = ctypes.c_bool
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
     return user32
 
 
@@ -712,7 +714,12 @@ def activate_window(hwnd):
         hwnd = int(hwnd)
         if not user32.IsWindow(hwnd):
             return False
-        user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+        # 只有最小化的窗口才 SW_RESTORE：对已最大化的窗口调它会被「还原」成普通大小，
+        # 用户看到的就是目标窗口突然缩小了
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)      # SW_SHOW：不改变最大化 / 正常状态
         user32.BringWindowToTop(hwnd)
         if int(user32.GetForegroundWindow() or 0) == hwnd:
             return True

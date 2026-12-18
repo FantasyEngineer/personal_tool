@@ -88,17 +88,49 @@ jobs:
           find "$APP" -type l ! -exec test -e {} \; -print -delete
           echo "dangling symlinks cleaned: $APP"
 
-      - name: Ad-hoc codesign (macOS)
+      - name: Codesign (macOS)
         if: runner.os == 'macOS'
+        env:
+          # 固定自签证书：用同一张证书签名后，TCC（辅助功能/输入监控）授权
+          # 绑定的是证书而不是 cdhash，重新打包后不用再勾一次。
+          # 两个 secret 缺失时回退到 ad-hoc 签名，构建不会失败。
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          CERT_IDENTITY: Toolbox Dev Signing
         run: |
-          # Apple Silicon refuses to load unsigned Mach-O, which surfaces as
-          # "app is damaged". Sign the bundle and all nested binaries ad-hoc.
           APP="$(find "$GITHUB_WORKSPACE/dist" -maxdepth 3 -name 'Toolbox.app' -type d | head -n1)"
           if [ -z "$APP" ]; then echo "Toolbox.app not found under dist/"; ls -R dist; exit 1; fi
           echo "Signing: $APP"
+
+          IDENTITY=""
+          if [ -n "$MACOS_CERT_P12" ]; then
+            KC="$RUNNER_TEMP/build.keychain-db"
+            security create-keychain -p actions "$KC"
+            security set-keychain-settings -lut 3600 "$KC"
+            security unlock-keychain -p actions "$KC"
+            echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" \
+              -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k actions "$KC" >/dev/null
+            security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+            if security find-identity -p codesigning -v | grep -q "$CERT_IDENTITY"; then
+              IDENTITY="$CERT_IDENTITY"
+              echo "using identity: $IDENTITY"
+            else
+              echo "::warning::证书已导入但未找到可用身份，回退 ad-hoc"
+            fi
+          else
+            echo "::warning::未配置 MACOS_CERT_P12，回退 ad-hoc 签名（每次更新需重新授权辅助功能）"
+          fi
+
           codesign --remove-signature "$APP" 2>/dev/null || true
-          codesign --force --deep --sign - "$APP"
+          if [ -n "$IDENTITY" ]; then
+            codesign --force --deep --sign "$IDENTITY" "$APP"
+          else
+            codesign --force --deep --sign - "$APP"
+          fi
           codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | grep -E "Identifier|Authority" || true
 
       # Signing runs on tags and manual runs only: every request has to be
       # approved in SignPath and counts against the OSS plan's quota.

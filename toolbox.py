@@ -1966,6 +1966,31 @@ class UnicodeEscapeWindow(QMainWindow):
             self.close()
 
 
+def scroll_host(widget, background="#FFFFFF"):
+    """把工具窗口的内容套进滚动区。
+
+    有些页面自己就要 690 多像素高、1200 多像素宽，直接塞进窗口会把窗口顶大，
+    打开时比别的工具窗口大一圈。套一层滚动区后窗口恒为 tool_win_geometry() 的尺寸，
+    内容放不下就在窗口里滚动。
+    """
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    scroll.setStyleSheet(
+        "QScrollArea { background: %s; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: %s; }"
+        "QScrollBar:vertical { width: 7px; background: transparent; margin: 2px; }"
+        "QScrollBar::handle:vertical { background: #CAD4E2; border-radius: 3px; min-height: 24px; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        "QScrollBar:horizontal { height: 7px; background: transparent; margin: 2px; }"
+        "QScrollBar::handle:horizontal { background: #CAD4E2; border-radius: 3px; min-width: 24px; }"
+        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
+        % (background, background))
+    scroll.setWidget(widget)
+    return scroll
+
+
 class TabbedToolWindow(QMainWindow):
     """One entry point hosting several single-purpose tool windows as tabs."""
 
@@ -1982,7 +2007,7 @@ class TabbedToolWindow(QMainWindow):
         for cls, label in tools:
             win = cls()
             self._owners.append(win)
-            tabs.addTab(win.takeCentralWidget(), label)
+            tabs.addTab(scroll_host(win.takeCentralWidget()), label)
         self.setCentralWidget(tabs)
 
     def keyPressEvent(self, event):
@@ -8572,7 +8597,19 @@ class CryptoWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.setStyleSheet(_tab_style())
         for cls, name in self.PAGES:
-            tabs.addTab(cls(), name)
+            # 每个页签套一层滚动区：RSA / AES 这类字段多的页面自己需要 690 多像素高，
+            # 不套滚动区 Qt 会把窗口顶高到 720×692，比其他工具窗口大出一截。
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setStyleSheet("QScrollArea { background: #FFFFFF; border: none; }"
+                                 "QScrollArea > QWidget > QWidget { background: #FFFFFF; }"
+                                 "QScrollBar:vertical { width: 7px; background: transparent; margin: 2px; }"
+                                 "QScrollBar::handle:vertical { background: #CAD4E2; border-radius: 3px; min-height: 24px; }"
+                                 "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }")
+            scroll.setWidget(cls())
+            tabs.addTab(scroll, name)
         self.setCentralWidget(tabs)
 
     def keyPressEvent(self, event):
@@ -8680,7 +8717,7 @@ class QrCodeWindow(QMainWindow):
 
     def init_ui(self):
         central = QWidget()
-        self.setCentralWidget(central)
+        self.setCentralWidget(scroll_host(central))
         layout = QVBoxLayout(central)
         layout.setContentsMargins(15, 15, 15, 10)
         layout.setSpacing(10)
@@ -11853,8 +11890,7 @@ class ConfigWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("配置")
-        x, y, w, h = tool_win_geometry()
-        self.setGeometry(x, y, min(w + 180, 1000), min(h + 40, 700))
+        self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
         tabs = QTabWidget()
         tabs.setStyleSheet(_tab_style())
@@ -11865,7 +11901,7 @@ class ConfigWindow(QMainWindow):
         tabs.addTab(_SshPubkeyPage(), "SSH 密钥")
         tabs.addTab(_SshConfigPage(), "SSH 主机")
         tabs.addTab(_VisibilityPage(), "显示开关")
-        self.setCentralWidget(tabs)
+        self.setCentralWidget(scroll_host(tabs))
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -12178,7 +12214,7 @@ class DateTimeWindow(QMainWindow):
         outer = QVBoxLayout(container)
         outer.setContentsMargins(10, 10, 10, 10)
         outer.addWidget(tabs)
-        self.setCentralWidget(container)
+        self.setCentralWidget(scroll_host(container))
         self.input_edit.setText(str(int(time.time())))
         self._tick()
 
@@ -15648,7 +15684,7 @@ class SystemInfoWindow(QDialog):
         super().__init__(parent)
         self.setWindowTitle("系统信息")
         self.setWindowModality(Qt.NonModal)
-        self.resize(720, 620)
+        self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QDialog { background: #F6F8FC; }")
         self._thread = None
         self._sections = []
@@ -15931,7 +15967,8 @@ class S3BrowserWindow(QDialog):
         super().__init__(parent)
         self.setWindowTitle("对象存储（MinIO）")
         self.setWindowModality(Qt.NonModal)
-        self.resize(1040, 700)
+        # 和其他工具窗口同一套尺寸与居中规则，打开时不会突然比别的大一圈
+        self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QDialog { background: #FFFFFF; }")
         self._settings = load_s3_settings()
         self._bucket = self._settings.get("bucket") or ""

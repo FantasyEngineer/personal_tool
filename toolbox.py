@@ -13161,14 +13161,76 @@ class ClipboardPalette(QDialog):
         self.list = QListWidget(self)
         self.list.setIconSize(QSize(28, 28))
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setWordWrap(False)
         self.list.setTextElideMode(Qt.ElideRight)
         self.list.setFixedHeight(300)
+        self.list.setMouseTracking(True)
+        self.list.itemEntered.connect(self._preview_item)
+        self.list.viewport().setMouseTracking(True)
+        self.list.viewport().installEventFilter(self)
+        self.list.currentRowChanged.connect(self._preview_row)
         self.list.itemClicked.connect(lambda _item: self.choose())
         layout.addWidget(self.list)
         self.hint = QLabel("↑↓ 选择 · 回车粘贴 · Esc 关闭", self)
         self.hint.setStyleSheet("color: #8A94A6; font-size: 11px;")
         layout.addWidget(self.hint)
+        self.image_preview = QFrame(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.image_preview.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.image_preview.setFixedSize(440, 340)
+        self.image_preview.setStyleSheet("QFrame { background: #FFFFFF; border: 1px solid #CBD5E1; }")
+        preview_layout = QVBoxLayout(self.image_preview)
+        preview_layout.setContentsMargins(10, 10, 10, 10)
+        self.preview_image = QLabel()
+        self.preview_image.setAlignment(Qt.AlignCenter)
+        self.preview_image.setStyleSheet("border: none;")
+        self.preview_image.setFixedSize(418, 318)
+        self.preview_text = QPlainTextEdit()
+        self.preview_text.setReadOnly(True)
+        self.preview_text.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.preview_text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.preview_text.setStyleSheet("border: none; color: #202124; font-size: 13px;")
+        preview_layout.addWidget(self.preview_image)
+        preview_layout.addWidget(self.preview_text)
+
+    def _preview_item(self, item):
+        self._show_image_preview(self.list.row(item))
+
+    def _preview_row(self, row):
+        self._show_image_preview(row)
+
+    def _show_image_preview(self, row):
+        if row < 0 or row >= len(self.entries) or not self.isVisible():
+            self.image_preview.hide()
+            return
+        entry = self.entries[row]
+        if entry.get("kind") == "image":
+            path = self.history._entry_path(entry)
+            pixmap = QPixmap(path) if path and os.path.exists(path) else QPixmap()
+            if pixmap.isNull():
+                self.image_preview.hide()
+                return
+            self.preview_text.hide()
+            self.preview_image.show()
+            self.preview_image.setPixmap(pixmap.scaled(418, 318, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            self.preview_image.clear()
+            self.preview_image.hide()
+            self.preview_text.show()
+            content = entry.get("text") or entry.get("preview") or "(空文本)"
+            if entry.get("file"):
+                try:
+                    with open(self.history._entry_path(entry), "r", encoding="utf-8") as stream:
+                        content = stream.read(5000)
+                except (OSError, UnicodeError):
+                    pass
+            self.preview_text.setPlainText(content)
+        pos = self.mapToGlobal(QPoint(self.width() + 8, 0))
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen and pos.x() + self.image_preview.width() > screen.availableGeometry().right():
+            pos = self.mapToGlobal(QPoint(-self.image_preview.width() - 8, 0))
+        self.image_preview.move(pos)
+        self.image_preview.show()
 
     @staticmethod
     def _stamp(entry):
@@ -13327,6 +13389,7 @@ class ClipboardPalette(QDialog):
         self._mouse_prev = pressed
 
     def hideEvent(self, event):
+        self.image_preview.hide()
         if self._poller is not None:
             self._poller.stop()
         if platform.system() == "Darwin":
@@ -13338,6 +13401,8 @@ class ClipboardPalette(QDialog):
         super().hideEvent(event)
 
     def eventFilter(self, obj, event):
+        if obj is self.list.viewport() and event.type() == QEvent.Leave:
+            self.image_preview.hide()
         if obj is self.search and event.type() == QEvent.KeyPress:
             key = event.key()
             if key in (Qt.Key_Down, Qt.Key_Up):

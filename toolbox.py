@@ -14,6 +14,7 @@ import hashlib
 import importlib
 import xml.dom.minidom
 import urllib.request
+import http.client
 import time
 import uuid
 import io
@@ -60,12 +61,14 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QS
                               QDialog, QFormLayout, QDialogButtonBox,
                               QDateEdit, QDateTimeEdit, QTimeEdit,
                               QAbstractItemView, QKeySequenceEdit, QProgressBar, QSizePolicy,
-                              QTableWidget, QTableWidgetItem)
+                              QTableWidget, QTableWidgetItem,
+                              QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
+                              QToolButton)
 from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QThread, QObject, pyqtSignal, QTimer, QUrl, QLockFile, QDate, QDateTime, QTime, QAbstractNativeEventFilter, QEvent, QSize, QStandardPaths, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import (QFont, QCursor, QTextCursor, QColor, QPen, QPixmap, QPainter, QIcon,
                          QTextLayout, QTextOption,
                          QImage, QLinearGradient, QRadialGradient, QBrush, QDesktopServices, QPalette,
-                         QKeySequence, QPainterPath, QPolygonF, QFontMetrics)
+                         QKeySequence, QPainterPath, QPolygonF, QFontMetrics, QTransform)
 
 
 from toolbox_app.constants import (
@@ -135,6 +138,10 @@ from toolbox_app.kit.updatekit import (
     extract_update_package,
 )
 from toolbox_app.kit.netkit import https_context
+from toolbox_app.kit.dnskit import (
+    COMMON_DNS as DNS_PRESETS, apply_dns as dns_apply, flush_dns_cache as dns_flush_cache,
+    list_dns as dns_list, reset_dns as dns_reset, valid_ipv4 as dns_valid_ipv4,
+)
 from toolbox_app.kit.ocrkit import (
     OCR_ENGINE_LABELS, rapidocr_available, rapidocr_version, ocr_runtime_root,
     ocr_runtime_abi_issue, ocr_runtime_site, ocr_runtime_mismatch, rapidocr_engine,
@@ -374,16 +381,63 @@ class ProcessManagerWindow(QMainWindow):
         super().closeEvent(event)
 
 
+class _TabArrowButton(QPushButton):
+    """标签栏的翻页箭头：三角形自己画，免得各平台标准图标长得不一样。"""
+
+    def __init__(self, direction, parent=None):
+        super().__init__(parent)
+        self._direction = direction          # -1 向左，1 向右
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            color = QColor("#CFCFCF")
+        elif self.underMouse():
+            color = QColor("#1A73E8")
+        else:
+            color = QColor("#666666")
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        half, depth = 5.0, 3.5
+        if self._direction < 0:
+            points = [QPointF(cx + depth, cy - half), QPointF(cx + depth, cy + half),
+                      QPointF(cx - depth, cy)]
+        else:
+            points = [QPointF(cx - depth, cy - half), QPointF(cx - depth, cy + half),
+                      QPointF(cx + depth, cy)]
+        painter.drawPolygon(QPolygonF(points))
+
+
 class BlankClickTabBar(QTabBar):
-    """点标签栏的空白处就新开一个标签，省掉旁边的“新建”按钮。"""
+    """双击标签栏的空白处才新开标签（单击留白不再新建，免得点空处误加标签）。"""
 
-    blank_clicked = pyqtSignal()
+    blank_double_clicked = pyqtSignal()
+    bar_pressed = pyqtSignal()      # 在标签栏上按下（含空白处）：用来结束正在进行的改名
 
-    def mouseReleaseEvent(self, event):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # QTabBar 处理双击时会自己再走一遍 mousePressEvent，
+        # 那一趟不能当成「用户单击标签栏」，否则刚打开的双击改名框会被立刻收掉。
+        self._in_double_click = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and not self._in_double_click:
+            self.bar_pressed.emit()
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and self.tabAt(event.pos()) < 0:
-            self.blank_clicked.emit()
+            self.blank_double_clicked.emit()
             return
-        super().mouseReleaseEvent(event)
+        self._in_double_click = True
+        try:
+            super().mouseDoubleClickEvent(event)
+        finally:
+            self._in_double_click = False
 
 
 class _WrapItemDelegate(QStyledItemDelegate):
@@ -628,7 +682,7 @@ class JsonFormatterWindow(QMainWindow):
             page = self._build_page()
             title = str(entry.get("title") or self._next_title())
             index = self.tabs.addTab(page["widget"], title)
-            self.tabs.setTabToolTip(index, "双击标签可以重命名")
+            self.tabs.setTabToolTip(index, "双击标签重命名；双击标签栏右侧空白新建标签")
             page["input"].textChanged.connect(self._schedule_save)
             text = entry.get("text") or ""
             if text:
@@ -689,6 +743,7 @@ class JsonFormatterWindow(QMainWindow):
             QTabBar::tab:hover { color: #1A73E8; }
             QTabBar::close-button { subcontrol-position: right center; margin: 0 2px 0 2px; }
             QTabBar::close-button:hover { background: #FFE3E3; border-radius: 3px; }
+            QTabBar::scroller { width: 0px; }
         """)
         self.tabs.tabCloseRequested.connect(self.close_tab)
 
@@ -698,23 +753,121 @@ class JsonFormatterWindow(QMainWindow):
         # setTabBar 会换掉整个标签栏，先前设的「可关闭」会丢，必须在这之后再设一次，
         # 否则底部的标签既没有 ×，右键也没有关闭入口。
         tab_bar.setTabsClosable(True)
+        # QTabWidget 只在构造时把自己的 tabCloseRequested 接到内部标签栏上，
+        # setTabBar 换上新标签栏后这层转发不会重建，× 发出的关闭请求到不了窗口。
+        # 所以这里把标签栏的信号直接接到 close_tab，点了 × 才真的会关。
+        tab_bar.tabCloseRequested.connect(self.close_tab)
         tab_bar.setContextMenuPolicy(Qt.CustomContextMenu)
         tab_bar.customContextMenuRequested.connect(self.show_tab_menu)
-        tab_bar.blank_clicked.connect(self.add_tab)
+        tab_bar.blank_double_clicked.connect(self.add_tab)
         tab_bar.tabBarDoubleClicked.connect(self.begin_rename)
-        # 标签栏本身只有标签那么宽，右侧那一截空白属于 QTabWidget，
-        # 在这里补一次判断，让两处空白都能新增标签。
+        # 标签名正在就地编辑时，点标签栏（尤其是空白处）就把这次改名收尾，
+        # 不然输入框会一直挂在那儿等回车或 Esc。
+        tab_bar.bar_pressed.connect(lambda: self._finish_tab_rename(True))
+        # 标签栏右侧那一截留白属于 QTabWidget，也按「双击空白新建标签」处理。
         self.tabs.installEventFilter(self)
+
+        # 原生滚动箭头会紧贴在最后一个标签右边，挤成一团看不清。
+        # 上面把 QTabBar::scroller 的宽度压成 0 把它藏掉，这里自己在右侧留白里放一对箭头，
+        # 与标签之间空出 TAB_SCROLL_GAP（40px）。
+        self._tab_prev = self._make_tab_scroll_button(False)
+        self._tab_next = self._make_tab_scroll_button(True)
+        self.tabs.currentChanged.connect(lambda _i: self._place_tab_scroll_buttons())
 
         layout.addWidget(self.tabs, 1)
 
         self.add_tab()
+        self._reserve_tab_bar_blank()
+
+    # 标签栏右侧固定留出这么宽的一条空白：标签多到铺满时，还有地方双击新建标签，
+    # 也放得下自己画的那对滚动箭头（40px 间隔 + 两个 22px 按钮 + 少量右边距）。
+    TAB_BAR_BLANK = 96
+    TAB_SCROLL_GAP = 40
+    TAB_SCROLL_SIZE = 22
+
+    def _make_tab_scroll_button(self, is_next):
+        btn = _TabArrowButton(1 if is_next else -1, self.tabs)
+        btn.setFixedSize(self.TAB_SCROLL_SIZE, self.TAB_SCROLL_SIZE)
+        btn.setToolTip("下一个标签" if is_next else "上一个标签")
+        btn.setStyleSheet("""
+            QPushButton { background: #F5F5F5; border: 1px solid #E0E0E0;
+                border-radius: 3px; padding: 0; }
+            QPushButton:hover { border-color: #1A73E8; background: #FFFFFF; }
+            QPushButton:disabled { background: #FAFAFA; border-color: #EDEDED; }
+        """)
+        btn.clicked.connect(lambda: self._step_tab(1 if is_next else -1))
+        btn.hide()
+        return btn
+
+    def _step_tab(self, step):
+        """箭头翻一个标签：切过去的标签会被 QTabBar 自动滚进可视区。"""
+        index = self.tabs.currentIndex() + step
+        if 0 <= index < self.tabs.count():
+            self.tabs.setCurrentIndex(index)
+
+    def _tabs_overflow(self):
+        bar = self.tabs.tabBar()
+        total = sum(bar.tabRect(i).width() for i in range(bar.count()))
+        return total > bar.width()
+
+    def _place_tab_scroll_buttons(self):
+        """把两个箭头摆在标签栏右侧留白里，离标签 TAB_SCROLL_GAP；不挤的时候不显示。"""
+        bar = getattr(self, "tabs", None)
+        bar = bar.tabBar() if bar is not None else None
+        if bar is None or not hasattr(self, "_tab_prev"):
+            return
+        show = self._tabs_overflow()
+        self._tab_prev.setVisible(show)
+        self._tab_next.setVisible(show)
+        if not show:
+            return
+        geo = bar.geometry()
+        x = geo.right() + 1 + self.TAB_SCROLL_GAP
+        y = geo.center().y() - self.TAB_SCROLL_SIZE // 2
+        self._tab_prev.move(x, y)
+        self._tab_next.move(x + self.TAB_SCROLL_SIZE + 2, y)
+        self._tab_prev.setEnabled(self.tabs.currentIndex() > 0)
+        self._tab_next.setEnabled(self.tabs.currentIndex() < self.tabs.count() - 1)
+        self._tab_prev.raise_()
+        self._tab_next.raise_()
+
+    def _reserve_tab_bar_blank(self):
+        """把标签栏压窗宽短一截，右边那条空白归 QTabWidget，双击它就能新建标签。"""
+        bar = self.tabs.tabBar()
+        if bar is None:
+            return
+        width = max(200, self.tabs.width() - self.TAB_BAR_BLANK)
+        if bar.maximumWidth() != width:
+            bar.setMaximumWidth(width)
+        QTimer.singleShot(0, self._place_tab_scroll_buttons)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "tabs"):
+            # 立刻算一次按当前宽度压好；布局落定后再补一次，避免用到旧宽度。
+            self._reserve_tab_bar_blank()
+            QTimer.singleShot(0, self._reserve_tab_bar_blank)
+
+    def showEvent(self, event):
+        # 窗口按最终尺寸弹出时不会再有 resizeEvent，这里补算一次，标签栏别停在初始的窄宽度上。
+        super().showEvent(event)
+        if hasattr(self, "tabs"):
+            self._reserve_tab_bar_blank()
+            QTimer.singleShot(0, self._reserve_tab_bar_blank)
 
     def eventFilter(self, obj, event):
-        if obj is self.tabs and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+        if obj is self.tabs and event.type() == QEvent.Resize:
+            # 标签区自己变宽变窄（窗口缩放、布局落定）时按新宽度重算右侧留白。
+            self._reserve_tab_bar_blank()
+            return False
+        if obj is self.tabs and event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick) \
+                and event.button() == Qt.LeftButton:
             bar_area = self.tabs.tabBar().geometry()
             pos = event.pos()
             if bar_area.top() <= pos.y() <= bar_area.bottom() and pos.x() > bar_area.right():
+                if event.type() == QEvent.MouseButtonPress:
+                    self._finish_tab_rename(True)   # 点右侧留白也把正在改的名收尾
+                    return False
                 self.add_tab()
                 return True
         return super().eventFilter(obj, event)
@@ -934,19 +1087,21 @@ class JsonFormatterWindow(QMainWindow):
     def add_tab(self, title=None):
         page = self._build_page()
         index = self.tabs.addTab(page["widget"], title or self._next_title())
-        self.tabs.setTabToolTip(index, "双击标签可以重命名")
+        self.tabs.setTabToolTip(index, "双击标签重命名；双击标签栏右侧空白新建标签")
         self.tabs.setCurrentIndex(index)
         page["input"].textChanged.connect(self._schedule_save)
         page["input"].setFocus()
+        self._place_tab_scroll_buttons()
         self._schedule_save()
         return page
 
     def begin_rename(self, index=None):
-        """双击底部标签就地改名：回车或失焦生效，Esc 放弃。"""
+        """双击底部标签就地改名：回车或失焦生效，Esc 放弃，点标签栏空白处也收尾。"""
         if index is None:
             index = self.tabs.currentIndex()
         if index is None or index < 0 or index >= self.tabs.count():
             return
+        self._finish_tab_rename(True)   # 上一个还没收尾的输入框先关掉，别叠起来
         bar = self.tabs.tabBar()
         rect = bar.tabRect(index)
         if not rect.isValid():
@@ -963,22 +1118,69 @@ class JsonFormatterWindow(QMainWindow):
         edit.setFocus()
         state = {"done": False}
 
+        # 记住改名开始时这个标签在标签栏里的位置：名字变长变短会让 QTabBar 重新排版，
+        # 它顺手把整条标签栏滚到别处去（常见是一路滚到最右端），收尾后要挪回原位。
+        anchor = (index, rect.x())
+
         def finish(accept):
             if state["done"]:
                 return
             state["done"] = True
+            self._rename_finish = None
             if accept:
                 text = edit.text().strip()
                 if text:
                     self.tabs.setTabText(index, text)
+                    self._place_tab_scroll_buttons()
                     self._schedule_save()
             edit.hide()
             edit.deleteLater()
+            QTimer.singleShot(0, lambda: self._keep_tab_bar_anchor(*anchor))
 
         edit.returnPressed.connect(lambda: finish(True))
         edit.editingFinished.connect(lambda: finish(True))
         edit.keyPressEvent = self._rename_key_handler(edit, finish)
         self._rename_edit = edit      # 留住引用，避免输入框被提前回收
+        self._rename_finish = finish
+        # 输入框是标签栏的子控件，摆上去那一刻标签栏也可能自己挪一下，先对回原位
+        QTimer.singleShot(0, lambda: self._keep_tab_bar_anchor(*anchor))
+
+    def _tab_scroller(self, bar, left):
+        """QTabBar 自带的滚动小按钮（被样式压成 0 宽，但 click() 仍能把标签栏平移几像素）。"""
+        want = Qt.LeftArrow if left else Qt.RightArrow
+        for btn in bar.findChildren(QToolButton):
+            if btn.arrowType() == want:
+                return btn
+        return None
+
+    def _keep_tab_bar_anchor(self, index, anchor_x):
+        """改名收尾后把标签栏挪回改名前的横向位置，别整条滚到最右端。"""
+        bar = getattr(self, "tabs", None)
+        bar = bar.tabBar() if bar is not None else None
+        if bar is None or index is None or not (0 <= index < self.tabs.count()):
+            return
+        if bar.tabRect(index).x() == anchor_x:
+            return
+        left = self._tab_scroller(bar, True)
+        right = self._tab_scroller(bar, False)
+        if left is None or right is None:
+            return
+        last = None
+        for _ in range(300):
+            now = bar.tabRect(index).x()
+            if now == anchor_x:
+                break
+            if now == last:          # 已经顶到头，挪不动了
+                break
+            last = now
+            (right if now > anchor_x else left).click()
+        self._place_tab_scroll_buttons()
+
+    def _finish_tab_rename(self, accept=True):
+        """把正在进行的就地改名收尾（accept=False 等于按 Esc）；没在改名就什么也不做。"""
+        finish = getattr(self, "_rename_finish", None)
+        if callable(finish):
+            finish(accept)
 
     @staticmethod
     def _rename_key_handler(edit, finish):
@@ -1039,6 +1241,7 @@ class JsonFormatterWindow(QMainWindow):
         """关掉一个标签；关到最后一个时留一个空白标签，窗口不会变成空的。"""
         if index is None or index < 0 or index >= self.tabs.count():
             return
+        self._finish_tab_rename(True)   # 正在改名的输入框先收尾，免得跟着标签一起留下
         widget = self.tabs.widget(index)
         self._pages.pop(widget, None)
         self.tabs.removeTab(index)
@@ -1046,6 +1249,7 @@ class JsonFormatterWindow(QMainWindow):
             widget.deleteLater()
         if not self.tabs.count():
             self.add_tab()
+        self._place_tab_scroll_buttons()
         self._schedule_save()
 
     def close_other_tabs(self, keep_index):
@@ -9147,20 +9351,53 @@ class PingWindow(QMainWindow):
             self.close()
 
 
+class _DnsApplyWorker(QThread):
+    """改 DNS 要提权、可能会卡在 UAC 上，扔到后台线程里做。"""
+
+    done = pyqtSignal(bool, str)
+
+    def __init__(self, target, servers=None):
+        super().__init__()
+        self.target = target
+        self.servers = servers          # None 表示恢复自动获取
+
+    def run(self):
+        try:
+            if self.servers is None:
+                dns_reset(self.target)
+                message = "已恢复为自动获取（DHCP 下发）"
+            else:
+                dns_apply(self.target, self.servers)
+                message = "已设置 DNS: " + "、".join(self.servers)
+            if dns_flush_cache():
+                message += "，DNS 缓存已刷新"
+            else:
+                message += "（缓存刷新失败，可能要多等几秒才生效）"
+            self.done.emit(True, message)
+        except PermissionError as e:
+            self.done.emit(False, str(e))
+        except Exception as e:
+            self.done.emit(False, str(e) or "设置失败")
+
+
 class DNSWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DNS 查询")
         self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
+        self._interfaces = []
+        self._worker = None
         self.init_ui()
+        self.reload_interfaces()
 
+    # ---------- 界面 ----------
     def init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(15, 15, 15, 10)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         input_layout = QHBoxLayout()
         input_layout.addWidget(QLabel("域名:"))
@@ -9185,14 +9422,213 @@ class DNSWindow(QMainWindow):
         input_layout.addWidget(self.query_btn)
         layout.addLayout(input_layout)
 
+        section = QLabel("本机 DNS")
+        section.setStyleSheet("color: #5F6368; font-size: 12px; font-weight: 600; margin-top: 4px;")
+        layout.addWidget(section)
+
+        iface_row = QHBoxLayout()
+        iface_row.addWidget(QLabel("网卡:"))
+        self.iface_combo = QComboBox()
+        self.iface_combo.setMinimumHeight(26)
+        self.iface_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.iface_combo.setMinimumContentsLength(14)
+        self.iface_combo.currentIndexChanged.connect(self._show_current_dns)
+        iface_row.addWidget(self.iface_combo, 1)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.setFixedSize(56, 26)
+        self.refresh_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.refresh_btn.setStyleSheet(_secondary_btn())
+        self.refresh_btn.clicked.connect(self.reload_interfaces)
+        iface_row.addWidget(self.refresh_btn)
+        layout.addLayout(iface_row)
+
+        self.current_label = QLabel("正在读取…")
+        self.current_label.setWordWrap(True)
+        self.current_label.setStyleSheet("color: #1A73E8; font-size: 12px;")
+        layout.addWidget(self.current_label)
+
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("常用:"))
+        self.preset_combo = QComboBox()
+        self.preset_combo.setMinimumHeight(26)
+        for name, _servers in DNS_PRESETS:
+            self.preset_combo.addItem(name)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        preset_row.addWidget(self.preset_combo, 1)
+        layout.addLayout(preset_row)
+
+        addr_row = QHBoxLayout()
+        addr_row.addWidget(QLabel("主:"))
+        self.primary_edit = QLineEdit()
+        self.primary_edit.setPlaceholderText("如 223.5.5.5")
+        self.primary_edit.setStyleSheet("""
+            QLineEdit { border: 1px solid #D0D0D0; border-radius: 4px; padding: 4px 8px; font-size: 12px; }
+            QLineEdit:focus { border-color: #1A73E8; }
+            QLineEdit:disabled { background: #F5F5F5; color: #9AA0A6; }
+        """)
+        addr_row.addWidget(self.primary_edit, 1)
+        addr_row.addWidget(QLabel("备:"))
+        self.secondary_edit = QLineEdit()
+        self.secondary_edit.setPlaceholderText("可留空")
+        self.secondary_edit.setStyleSheet(self.primary_edit.styleSheet())
+        addr_row.addWidget(self.secondary_edit, 1)
+        layout.addLayout(addr_row)
+
+        btn_row = QHBoxLayout()
+        self.apply_btn = QPushButton("应用")
+        self.apply_btn.setFixedSize(80, 28)
+        self.apply_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.apply_btn.setStyleSheet("""
+            QPushButton { color: #FFFFFF; background: #1A73E8; border: none; border-radius: 4px; font-size: 12px; }
+            QPushButton:hover { background: #1557B0; }
+            QPushButton:disabled { background: #CCCCCC; }
+        """)
+        self.apply_btn.clicked.connect(self.apply_dns_setting)
+        self.reset_btn = QPushButton("恢复自动获取")
+        self.reset_btn.setFixedSize(110, 28)
+        self.reset_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.reset_btn.setStyleSheet(_secondary_btn())
+        self.reset_btn.clicked.connect(self.reset_dns_setting)
+        btn_row.addWidget(self.apply_btn)
+        btn_row.addWidget(self.reset_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        self.hint_label = QLabel("改 DNS 需要管理员权限，会弹一次系统授权框；改完自动刷新 DNS 缓存")
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet("color: #80868B; font-size: 11px;")
+        layout.addWidget(self.hint_label)
+
         self.result_text = QTextEdit()
         self.result_text.setReadOnly(True)
         self.result_text.setStyleSheet("""
             QTextEdit { border: 1px solid #D0D0D0; border-radius: 4px; padding: 8px;
                 font-family: "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; background: #FAFAFA; }
         """)
-        layout.addWidget(self.result_text)
+        layout.addWidget(self.result_text, 1)
 
+        self._on_preset_changed(0)
+
+    # ---------- 本机 DNS ----------
+    @staticmethod
+    def _short_servers(servers, limit=2):
+        if not servers:
+            return ""
+        if len(servers) <= limit:
+            return "、".join(servers)
+        return "、".join(servers[:limit]) + " 等 %d 个" % len(servers)
+
+    def reload_interfaces(self):
+        try:
+            items = dns_list()
+        except Exception as e:
+            self.current_label.setText("读取本机 DNS 失败: %s" % e)
+            return
+        keep = self._selected_interface()
+        keep_name = keep["name"] if keep else ""
+        self._interfaces = items
+        self.iface_combo.blockSignals(True)
+        self.iface_combo.clear()
+        for item in items:
+            if item.get("auto", True):
+                suffix = "自动"
+            else:
+                suffix = self._short_servers(item["servers"]) or "未设置"
+            self.iface_combo.addItem("%s（%s）" % (item["name"], suffix))
+        self.iface_combo.blockSignals(False)
+        for i, item in enumerate(items):
+            if item["name"] == keep_name:
+                self.iface_combo.setCurrentIndex(i)
+                break
+        self._show_current_dns()
+
+    def _selected_interface(self):
+        index = self.iface_combo.currentIndex()
+        if 0 <= index < len(self._interfaces):
+            return self._interfaces[index]
+        return None
+
+    def _show_current_dns(self, *_):
+        item = self._selected_interface()
+        if item is None:
+            self.current_label.setText("没有读到网卡信息")
+            return
+        if item["servers"]:
+            text = "当前 DNS: %s" % "、".join(item["servers"])
+            if item.get("auto", True):
+                text += "\n来源: 自动获取（DHCP 下发）"
+            else:
+                text += "\n来源: 手动设置"
+        elif item.get("auto", True):
+            text = "当前 DNS: 自动获取，还没拿到服务器地址（网卡可能没连上）"
+        else:
+            text = "当前 DNS: 没有设置"
+        self.current_label.setText(text)
+
+    def _on_preset_changed(self, index):
+        servers = DNS_PRESETS[index][1]
+        auto = not servers
+        self.primary_edit.clear()
+        self.secondary_edit.clear()
+        if servers:
+            self.primary_edit.setText(servers[0])
+            if len(servers) > 1:
+                self.secondary_edit.setText(servers[1])
+        self.primary_edit.setEnabled(not auto)
+        self.secondary_edit.setEnabled(not auto)
+        self.apply_btn.setText("恢复自动" if auto else "应用")
+
+    # ---------- 修改 ----------
+    def _start_worker(self, target, servers):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.apply_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
+        self.hint_label.setStyleSheet("color: #1A73E8; font-size: 11px;")
+        self.hint_label.setText("正在应用，可能会弹管理员授权框…")
+        self._worker = _DnsApplyWorker(target, servers)
+        self._worker.done.connect(self._on_applied)
+        self._worker.start()
+
+    def _on_applied(self, ok, message):
+        self.apply_btn.setEnabled(True)
+        self.reset_btn.setEnabled(True)
+        self.hint_label.setStyleSheet("color: %s; font-size: 11px;"
+                                      % ("#188038" if ok else "#C5221F"))
+        self.hint_label.setText(("✓ " if ok else "✗ ") + message)
+        if ok:
+            # 顺手把面板刷成真实状态，并提示下一步
+            self.result_text.setPlainText(
+                "DNS 已更新，并且已自动刷新系统 DNS 缓存。\n"
+                "浏览器里如果还显示旧解析，关掉标签页重开即可。")
+        self.reload_interfaces()
+
+    def apply_dns_setting(self):
+        item = self._selected_interface()
+        if item is None:
+            return
+        if self.preset_combo.currentIndex() == 0:
+            self._start_worker(item["index"], None)      # 选的是「自动获取」
+            return
+        servers = [text.strip() for text in (self.primary_edit.text(), self.secondary_edit.text())
+                   if text.strip()]
+        if not servers:
+            QMessageBox.warning(self, "提示", "请先填写 DNS 地址", QMessageBox.Ok)
+            return
+        for server in servers:
+            if not dns_valid_ipv4(server):
+                QMessageBox.warning(self, "提示", "不是合法的 IPv4 地址: %s" % server, QMessageBox.Ok)
+                return
+        self._start_worker(item["index"], servers)
+
+    def reset_dns_setting(self):
+        item = self._selected_interface()
+        if item is None:
+            return
+        self.preset_combo.setCurrentIndex(0)
+        self._start_worker(item["index"], None)
+
+    # ---------- 查询 ----------
     def do_query(self):
         if not self.query_btn.isEnabled():
             return
@@ -9443,76 +9879,266 @@ class PortScanWindow(QMainWindow):
             self.close()
 
 
+class _SpeedTestCancelled(Exception):
+    """测速过程中被用户取消。"""
+
+
 class SpeedTestWorker(QThread):
-    speed_done = pyqtSignal(str, str)
+    """网络测速：先量延迟，再多线程跑下载、上传，全程可取消。
+
+    单连接下载会被 TCP 慢启动和单流窗口限制拖死（千兆线路只跑出几十兆），
+    所以这里开多路并发，并且丢掉开头 WARMUP 秒的暖机数据再算平均速度。
+    """
+
+    speed_done = pyqtSignal(str, str)     # 状态, 结果正文
     progress = pyqtSignal(str)
 
-    SAMPLE_BYTES = 8 * 1024 * 1024
-    TIME_BUDGET = 20
+    DOWN_THREADS = 4
+    UP_THREADS = 3
+    DOWNLOAD_SECONDS = 8.0
+    UPLOAD_SECONDS = 6.0
+    WARMUP = 1.5
+    CHUNK = 262144
     SOCKET_TIMEOUT = 10
+    LATENCY_TRIES = 4
+    SMALL_URL = "https://speed.cloudflare.com/__down?bytes=1024"
+    # Cloudflare 的 __down 每连接最多给到 50MB，再大直接 403；25MB×4 路够跑满千兆
+    DOWN_URL = "https://speed.cloudflare.com/__down?bytes=26214400"
+    FALLBACK_DOWN_URL = "https://proof.ovh.net/files/100Mb.dat"
+    UP_HOST = "speed.cloudflare.com"
+    UP_PATH = "/__up"
+    UP_PAYLOAD = 4 * 1024 * 1024
 
     def __init__(self):
         super().__init__()
         self._cancelled = False
+        self._lock = threading.Lock()
+        self._bytes = 0
 
     def cancel(self):
         self._cancelled = True
 
-    def run(self):
-        urls = [
-            "https://speed.cloudflare.com/__down?bytes=%d" % self.SAMPLE_BYTES,
-            "https://speed.hetzner.de/100MB.bin",
-        ]
-        last_err = None
-        for url in urls:
-            if self._cancelled:
-                self.speed_done.emit("已取消", "")
-                return
-            try:
-                result = self._measure(url)
-                if result is None:
-                    self.speed_done.emit("已取消", "")
-                    return
-                self.speed_done.emit("测速完成", result)
-                return
-            except Exception as e:
-                last_err = e
-        self.speed_done.emit("测速失败", "错误: %s" % last_err)
+    # ---------- 计数 ----------
+    def _reset(self):
+        with self._lock:
+            self._bytes = 0
 
-    def _measure(self, url):
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        response = urllib.request.urlopen(req, timeout=self.SOCKET_TIMEOUT,
-                                          context=https_context())
-        total = 0
-        start = time.perf_counter()
-        last_report = start
-        try:
-            while total < self.SAMPLE_BYTES:
-                if self._cancelled:
-                    return None
-                chunk = response.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                now = time.perf_counter()
-                elapsed = now - start
-                if now - last_report >= 0.5:
-                    self.progress.emit("%s Mbps（已下载 %.1f MB）" % (
-                        self._mbps(total, elapsed), total / 1048576.0))
-                    last_report = now
-                if elapsed >= self.TIME_BUDGET:
-                    break
-        finally:
-            response.close()
-        duration = time.perf_counter() - start
-        if total == 0 or duration <= 0:
-            raise RuntimeError("未收到数据")
-        return "下载速度: %s Mbps\n(%.1f MB / %.1f 秒)" % (
-            self._mbps(total, duration), total / 1048576.0, duration)
+    def _add(self, n):
+        with self._lock:
+            self._bytes += n
+
+    def _total(self):
+        with self._lock:
+            return self._bytes
 
     @staticmethod
-    def _mbps(total_bytes, seconds):
-        return "%.1f" % ((total_bytes / 1048576.0 * 8) / seconds) if seconds > 0 else "0.0"
+    def _mbps(nbytes, seconds):
+        return (nbytes * 8.0) / 1048576.0 / seconds if seconds > 0 else 0.0
+
+    # 常见宽带档位（运营商标的 1000M 就是 1000 Mbps 下行）
+    PLAN_TIERS = (10, 20, 30, 50, 100, 200, 300, 500, 800, 1000, 2000, 3000, 5000, 10000)
+
+    @classmethod
+    def _plan_tier(cls, mbps):
+        """按实测下行速度猜最接近的宽带档位；太慢就返回 0。"""
+        if mbps is None or mbps < 8:
+            return 0
+        return min(cls.PLAN_TIERS, key=lambda t: abs(mbps - t) / float(t))
+
+    # ---------- 主流程 ----------
+    def run(self):
+        try:
+            self.progress.emit("正在测延迟…")
+            latency = self._measure_latency()
+
+            self.progress.emit("正在测下载…")
+            down = None
+            for url in (self.DOWN_URL, self.FALLBACK_DOWN_URL):
+                try:
+                    down = self._measure_download(url)
+                except RuntimeError:
+                    down = None
+                    continue
+                if down[1] >= 0.5:      # 拿到过半 MB 就算这个节点能用
+                    break
+                down = None
+            if down is None:
+                raise RuntimeError("下载测速没拿到数据（节点不通或被限速）")
+
+            self.progress.emit("正在测上传…")
+            try:
+                up = self._measure_upload()
+            except RuntimeError:
+                up = None          # 有的网络拦 POST，上传单独失败不影响整份结果
+        except _SpeedTestCancelled:
+            self.speed_done.emit("已取消", "")
+            return
+        except Exception as e:
+            self.speed_done.emit("测速失败", "错误: %s\n可以稍后再试，或检查代理/防火墙是否拦了 speed.cloudflare.com" % e)
+            return
+        tier = self._plan_tier(down[0])
+        lines = ["延迟: %s" % latency,
+                 "下载: %.1f Mbps（%.1f MB / %.1f 秒）" % (down[0], down[1], down[2]),
+                 "上传: " + ("%.1f Mbps（%.1f MB / %.1f 秒）" % (up[0], up[1], up[2]) if up
+                            else "拿不到数据（网络可能拦了上传）"),
+                 ("宽带: 大约 %dM（按下载速度估算，实际以签约为准）" % tier) if tier
+                 else "宽带: 10M 以下（按下载速度估算）"]
+        self.speed_done.emit("测速完成 · 大约 %dM 宽带" % tier if tier else "测速完成",
+                             "\n".join(lines))
+
+    # ---------- 延迟 ----------
+    def _measure_latency(self):
+        req = urllib.request.Request(self.SMALL_URL,
+                                     headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-store"})
+        times = []
+        for _ in range(self.LATENCY_TRIES):
+            if self._cancelled:
+                raise _SpeedTestCancelled()
+            started = time.perf_counter()
+            try:
+                resp = urllib.request.urlopen(req, timeout=self.SOCKET_TIMEOUT,
+                                              context=https_context())
+                resp.read()
+                resp.close()
+            except Exception:
+                if not times:
+                    raise
+                break
+            times.append((time.perf_counter() - started) * 1000.0)
+            time.sleep(0.15)
+        if not times:
+            raise RuntimeError("连不上测速节点")
+        times.sort()
+        mean = sum(times) / len(times)
+        jitter = (sum((t - mean) ** 2 for t in times) / len(times)) ** 0.5
+        return "%.0f ms（抖动 %.1f ms）" % (times[0], jitter)
+
+    # ---------- 下载 ----------
+    def _down_worker(self, url, stop):
+        req = urllib.request.Request(url,
+                                     headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-store"})
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.SOCKET_TIMEOUT, context=https_context())
+        except Exception:
+            return
+        try:
+            while not stop.is_set() and not self._cancelled:
+                chunk = resp.read(self.CHUNK)
+                if not chunk:
+                    break
+                self._add(len(chunk))
+        except Exception:
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def _measure_download(self, url=None):
+        url = url or self.DOWN_URL
+        self._reset()
+        stop = threading.Event()
+        workers = [threading.Thread(target=self._down_worker, args=(url, stop), daemon=True)
+                   for _ in range(self.DOWN_THREADS)]
+        for t in workers:
+            t.start()
+        started = time.perf_counter()
+        warm_bytes = None
+        warm_at = None
+        last_report = -1.0
+        try:
+            while True:
+                now = time.perf_counter() - started
+                if self._cancelled or now >= self.DOWNLOAD_SECONDS:
+                    break
+                if all(not t.is_alive() for t in workers):
+                    break
+                if warm_bytes is None and now >= self.WARMUP:
+                    warm_bytes, warm_at = self._total(), now
+                if now - last_report >= 0.5:
+                    last_report = now
+                    total = self._total()
+                    base = warm_bytes or 0
+                    span = (now - warm_at) if warm_at is not None else max(now, 0.05)
+                    self.progress.emit("下载 %s Mbps（已下载 %.1f MB）" % (
+                        "%.1f" % self._mbps(total - base, span), total / 1048576.0))
+                stop.wait(0.1)
+        finally:
+            elapsed = time.perf_counter() - started    # 收工时刻要在等线程退出之前记，否则被阻塞的线程会把时长拉长
+            stop.set()
+            for t in workers:
+                t.join(timeout=2)
+        if self._cancelled:
+            raise _SpeedTestCancelled()
+        total = self._total()
+        if total <= 0:
+            raise RuntimeError("下载测速没拿到数据")
+        base = warm_bytes or 0
+        span = (elapsed - warm_at) if warm_at is not None else elapsed
+        if span < 0.3:          # 网速太快，8MB 还没过暖机就跑完了，直接按全程算
+            base, span = 0, max(elapsed, 0.3)
+        return self._mbps(total - base, span), total / 1048576.0, span
+
+    # ---------- 上传 ----------
+    def _up_worker(self, stop):
+        block = b"\0" * self.CHUNK
+        try:
+            conn = http.client.HTTPSConnection(self.UP_HOST, timeout=self.SOCKET_TIMEOUT,
+                                               context=https_context())
+            conn.putrequest("POST", self.UP_PATH)
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("User-Agent", "Mozilla/5.0")
+            conn.putheader("Content-Length", str(self.UP_PAYLOAD))
+            conn.endheaders()
+            sent = 0
+            while sent < self.UP_PAYLOAD and not stop.is_set() and not self._cancelled:
+                size = min(self.CHUNK, self.UP_PAYLOAD - sent)
+                conn.send(block if size == self.CHUNK else block[:size])
+                sent += size
+                self._add(size)
+            try:
+                conn.getresponse().read()
+            except Exception:
+                pass
+            conn.close()
+        except Exception:
+            pass
+
+    def _measure_upload(self):
+        self._reset()
+        stop = threading.Event()
+        workers = [threading.Thread(target=self._up_worker, args=(stop,), daemon=True)
+                   for _ in range(self.UP_THREADS)]
+        for t in workers:
+            t.start()
+        started = time.perf_counter()
+        last_report = -1.0
+        try:
+            while True:
+                now = time.perf_counter() - started
+                if self._cancelled or now >= self.UPLOAD_SECONDS:
+                    break
+                if all(not t.is_alive() for t in workers):
+                    break
+                if now - last_report >= 0.5:
+                    last_report = now
+                    total = self._total()
+                    self.progress.emit("上传 %s Mbps（已上传 %.1f MB）" % (
+                        "%.1f" % self._mbps(total, max(now, 0.05)), total / 1048576.0))
+                stop.wait(0.1)
+        finally:
+            elapsed = time.perf_counter() - started    # 同上：先记时长再等线程
+            stop.set()
+            for t in workers:
+                t.join(timeout=2)
+        if self._cancelled:
+            raise _SpeedTestCancelled()
+        total = self._total()
+        if total <= 0:
+            raise RuntimeError("上传测速没拿到数据")
+        span = max(elapsed, 0.3)
+        return self._mbps(total, span), total / 1048576.0, span
 
 
 class SpeedTestWindow(QMainWindow):
@@ -9549,6 +10175,8 @@ class SpeedTestWindow(QMainWindow):
         self.result_label.setFont(QFont("PingFang SC", 14, QFont.Bold))
         self.result_label.setStyleSheet("color: #1A73E8;")
         self.result_label.setAlignment(Qt.AlignCenter)
+        self.result_label.setWordWrap(True)
+        self.result_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.result_label)
 
         layout.addStretch()
@@ -12613,8 +13241,162 @@ class DateTimeWindow(QMainWindow):
             cells[3].setStyleSheet("color: #E37400; font-size: 12px;")
 
 
+class _ClipImagePreview(QLabel):
+    """剪贴板窗口右侧的图片预览：双击可以打开大图查看。"""
+
+    double_clicked = pyqtSignal()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class _ClipImageView(QGraphicsView):
+    """大图显示区：滚轮缩放（以鼠标位置为中心）、按住拖动平移、双击关闭。"""
+
+    close_requested = pyqtSignal()
+    zoom_changed = pyqtSignal(float)      # 当前显示比例（相对原图）
+
+    MAX_ZOOM = 8.0
+
+    def __init__(self, pixmap, parent=None):
+        super().__init__(parent)
+        self._pix = pixmap
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self._item = QGraphicsPixmapItem(pixmap)
+        self._item.setTransformationMode(Qt.SmoothTransformation)
+        self._scene.addItem(self._item)
+        self._scale = 1.0
+        self._fit_scale = 1.0
+        self._auto_fit = True          # 没手动缩放过，就一直跟着窗口大小自适配
+        self.setFrameShape(QFrame.NoFrame)
+        self.setStyleSheet("QGraphicsView { background: #202124; border: none; }")
+        self.setDragMode(QGraphicsView.ScrollHandDrag)       # 放大后按住就能拖着看
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setRenderHints(QPainter.SmoothPixmapTransform | QPainter.Antialiasing)
+        self.setAlignment(Qt.AlignCenter)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    # ---------- 缩放 ----------
+    def _apply_scale(self, scale, recenter=True):
+        self._scale = scale
+        self.setTransform(QTransform().scale(scale, scale))
+        if recenter:
+            self.centerOn(self._item)
+        self.zoom_changed.emit(scale)
+
+    def fit_to_window(self):
+        """整图塞进可视区；小图最多先放到 3 倍，再大就只剩模糊了。"""
+        vw = max(1, self.viewport().width())
+        vh = max(1, self.viewport().height())
+        pw = max(1, self._pix.width())
+        ph = max(1, self._pix.height())
+        self._fit_scale = max(0.02, min(min(vw / pw, vh / ph), 3.0))
+        self._auto_fit = True
+        self._apply_scale(self._fit_scale)
+
+    def zoom(self, factor):
+        low = min(self._fit_scale, 1.0) * 0.25
+        target = max(low, min(self._scale * factor, self.MAX_ZOOM))
+        if abs(target - self._scale) < 1e-6:
+            return
+        self._auto_fit = False        # 手动缩放过就别再被窗口大小带着跑
+        self._apply_scale(target, recenter=False)
+
+    # ---------- 事件 ----------
+    def wheelEvent(self, event):
+        step = event.angleDelta().y() or event.angleDelta().x()
+        if not step:
+            return
+        self.zoom(1.25 if step > 0 else 1 / 1.25)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.close_requested.emit()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.close_requested.emit()
+            return
+        if event.key() in (Qt.Key_0, Qt.Key_F):
+            self.fit_to_window()
+            return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._auto_fit:
+            self.fit_to_window()
+        else:
+            self.zoom_changed.emit(self._scale)   # 只刷新百分比文字
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._auto_fit:
+            self.fit_to_window()
+
+
+class ClipImageViewer(QDialog):
+    """剪贴板图片的大图窗口：窗口可自由拉伸，滚轮缩放、拖动平移，双击或 Esc 关闭。"""
+
+    def __init__(self, pixmap, info="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("查看图片" + ((" · " + info) if info else ""))
+        self.setStyleSheet("QDialog { background: #202124; }")
+        self._pix = pixmap
+        self._info = info
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 6)
+        layout.setSpacing(4)
+        self.view = _ClipImageView(pixmap, self)
+        self.view.close_requested.connect(self.accept)
+        self.view.zoom_changed.connect(self._update_hint)
+        layout.addWidget(self.view, 1)
+        self.hint = QLabel("")
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setStyleSheet("color: #9AA0A6; font-size: 12px;")
+        layout.addWidget(self.hint)
+
+        screen = QApplication.desktop().availableGeometry(self)
+        area = QSize(int(screen.width() * 0.88), int(screen.height() * 0.88))
+        # 默认跟按钮点开的工具窗口一样大（同一套几何），从小图到大图都从一个尺寸开始看
+        gx, gy, gw, gh = tool_win_geometry()
+        self.setGeometry(gx, gy, min(gw, area.width()), min(gh, area.height()))
+        self.setMinimumSize(320, 240)      # 想拉多大拉多大，但别小到看不清
+        self._update_hint()                # 百分比等窗口显示后由视图的 fit 补上
+        self.view.setFocus()
+
+    def _update_hint(self, scale=None):
+        parts = ["滚轮缩放 · 按住拖动平移 · 双击或 Esc 关闭"]
+        if scale is not None:
+            parts.append("显示 %d%%" % round(scale * 100))
+        if self._info:
+            parts.append("原图 " + self._info)
+        self.hint.setText(" · ".join(parts))
+
+    def mouseDoubleClickEvent(self, event):
+        # 双击到底部提示条这类非图片区域也当关闭，和以前一样随手就能退出
+        if event.button() == Qt.LeftButton:
+            self.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class ClipboardHistoryWindow(QMainWindow):
-    """剪贴板历史：记录复制过的文字和图片，可搜索、预览、一键复制回去。
+    """剪贴板：记录复制过的文字和图片，可搜索、预览、一键复制回去。
 
     macOS 和 Windows 都没有开放「读系统剪贴板历史」的接口，所以只能在工具箱运行
     期间自己记录（窗口关掉、缩到托盘也在记，因为监听挂在窗口对象上）。记录落盘
@@ -12627,7 +13409,7 @@ class ClipboardHistoryWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("剪贴板历史")
+        self.setWindowTitle("剪贴板")
         self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
         root = os.path.join(os.path.expanduser("~"), ".personal_toolbox")
@@ -12705,11 +13487,12 @@ class ClipboardHistoryWindow(QMainWindow):
             QPlainTextEdit { font-family: "Menlo", "Consolas", "PingFang SC", monospace;
                 font-size: 12px; background: #FAFAFA; }
         """)
-        self.image_view = QLabel("选中左侧一条记录查看预览")
+        self.image_view = _ClipImagePreview("选中左侧一条记录查看预览")
         self.image_view.setAlignment(Qt.AlignCenter)
         self.image_view.setStyleSheet("border: 1px solid #E0E0E0; border-radius: 4px;"
                                       " background: #FAFAFA; color: #9AA0A6; font-size: 12px;")
         self.image_view.setMinimumSize(120, 120)
+        self.image_view.double_clicked.connect(self.open_image_preview)
         right_layout.addWidget(self.text_view, 1)
         right_layout.addWidget(self.image_view, 1)
         split.addWidget(right)
@@ -12920,6 +13703,7 @@ class ClipboardHistoryWindow(QMainWindow):
             self.text_view.setPlainText("")
             self.image_view.setPixmap(QPixmap())
             self.image_view.setText("还没有记录。复制一段文字或一张图片就会出现在这里。")
+            self.image_view.setToolTip("")
             self.show_text_preview(False)
             self.info_label.setText("共 0 条")
 
@@ -12940,6 +13724,16 @@ class ClipboardHistoryWindow(QMainWindow):
             return None
         return self.items[self.rows[row]]
 
+    def open_image_preview(self):
+        """双击右侧预览：把当前图片按屏幕大小放大看，文字记录没有可放大的东西。"""
+        entry = self._selected_entry()
+        if entry is None or entry.get("kind") != "image":
+            return
+        if self._pix is None or self._pix.isNull():
+            return
+        info = "%d×%d" % (self._pix.width(), self._pix.height())
+        ClipImageViewer(self._pix, info, self).exec_()
+
     def show_preview(self, row):
         entry = self._selected_entry()
         if entry is None:
@@ -12951,10 +13745,12 @@ class ClipboardHistoryWindow(QMainWindow):
             self._pix = QPixmap(path) if os.path.exists(path) else None
             if self._pix is not None and not self._pix.isNull():
                 self.image_view.setText("")
+                self.image_view.setToolTip("双击查看大图（可滚轮缩放）")
                 self.show_text_preview(False)
                 self._fit_image()
             else:
                 self.image_view.setText("图片文件已丢失")
+                self.image_view.setToolTip("")
                 self.show_text_preview(False)
             self.info_label.setText("图片 · %d×%d · %.1f KB · %s · 共 %d 条"
                                     % (entry.get("w", 0), entry.get("h", 0), size / 1024.0,
@@ -12974,7 +13770,7 @@ class ClipboardHistoryWindow(QMainWindow):
     def copy_selected(self):
         entry = self._selected_entry()
         if entry is None:
-            QMessageBox.information(self, "剪贴板历史", "先选一条记录。")
+            QMessageBox.information(self, "剪贴板", "先选一条记录。")
             return
         if self.copy_entry(entry):
             self.info_label.setText("已复制到剪贴板 · 共 %d 条" % len(self.items))
@@ -12991,7 +13787,7 @@ class ClipboardHistoryWindow(QMainWindow):
                 pix = QPixmap(path) if os.path.exists(path) else QPixmap()
                 if pix.isNull():
                     if not quiet:
-                        QMessageBox.warning(self, "剪贴板历史", "图片文件不存在了。")
+                        QMessageBox.warning(self, "剪贴板", "图片文件不存在了。")
                     return False
                 cb.setPixmap(pix)
                 self._last_key = self._file_digest(path)
@@ -12999,7 +13795,7 @@ class ClipboardHistoryWindow(QMainWindow):
                 text = self.entry_text(entry)
                 if not text:
                     if not quiet:
-                        QMessageBox.warning(self, "剪贴板历史", "这条记录的内容读不到了。")
+                        QMessageBox.warning(self, "剪贴板", "这条记录的内容读不到了。")
                     return False
                 cb.setText(text)
                 # 记下这次写的指纹，免得监听又把它当成新内容存一遍
@@ -13031,7 +13827,7 @@ class ClipboardHistoryWindow(QMainWindow):
     def clear_all(self):
         if not self.items:
             return
-        if QMessageBox.question(self, "剪贴板历史", "清空全部 %d 条记录？" % len(self.items),
+        if QMessageBox.question(self, "剪贴板", "清空全部 %d 条记录？" % len(self.items),
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         for entry in self.items:
@@ -13433,7 +14229,7 @@ class ClipboardPalette(QDialog):
 # 首页按钮的悬停说明：直接列出工具内部的页签或主要功能，省得一个个点开找。
 TOOL_TIPS = {
     "网络诊断": "页签：Ping 测试 / 路由追踪 / DNS 查询 / 端口扫描 / 网络测速 · 目标地址跨页签同步",
-    "剪贴板历史": "功能：记录复制过的文字和图片 · 搜索 · 预览（文字 / 图片）· 一键复制回去 · 删除 / 清空 · 可暂停记录",
+    "剪贴板": "功能：记录复制过的文字和图片 · 搜索 · 预览（文字 / 图片）· 一键复制回去 · 删除 / 清空 · 可暂停记录",
     "进程管理": "功能：进程列表 · 按名称/PID/窗口标题搜索 · 按端口过滤 · 结束进程",
     "配置": "页签：环境变量 / 进程内变量 / Git 配置 / 镜像源 / SSH 密钥 / SSH 主机 / 显示开关",
     "JSON 格式化": "功能：多标签各自独立输入与结果 · 结果可折叠树 · 双击标签重命名 · 结果逐行右键复制 · 压缩 / 转义 / 中文符号转英文",
@@ -13465,10 +14261,10 @@ TOOL_TIPS = {
 
 # 拼音搜索映射：支持输入拼音匹配工具（不增加依赖的轻量方案）
 PINYIN_MAP = {
-    "jiantieban": ["剪贴板历史"],
-    "jiantie": ["剪贴板历史"],
-    "clipboard": ["剪贴板历史"],
-    "niantie": ["剪贴板历史"],
+    "jiantieban": ["剪贴板"],
+    "jiantie": ["剪贴板"],
+    "clipboard": ["剪贴板"],
+    "niantie": ["剪贴板"],
     "jincheng": ["进程管理"],
     "duankou": ["网络诊断"],
     "ping": ["网络诊断"],
@@ -16838,10 +17634,10 @@ class ToolboxWindow(QMainWindow):
 
         self.create_section("系统与桌面", [
             "网络诊断", "进程管理", "配置", "截图", "长截图", "图片处理",
-            "剪贴板历史", "模拟锁屏", "文字雨", "对象存储"
+            "剪贴板", "模拟锁屏", "文字雨", "对象存储"
         ], {
             "网络诊断": self.show_network,
-            "剪贴板历史": self.show_clipboard_history,
+            "剪贴板": self.show_clipboard_history,
             "对象存储": self.show_s3_browser,
             "进程管理": self.show_process_search,
             "配置": self.show_config,

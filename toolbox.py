@@ -3917,6 +3917,61 @@ class ScreenPickOverlay(QWidget):
         painter.end()
 
 
+class _MonitorRect(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MonitorInfoEx(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", _MonitorRect),
+                ("rcWork", _MonitorRect), ("dwFlags", ctypes.c_ulong),
+                ("szDevice", ctypes.c_wchar * 32)]
+
+
+def windows_monitors():
+    """列出每块显示器的物理矩形（虚拟桌面坐标）：[(设备名, (x, y, w, h))]。
+
+    QScreen.geometry() 是 Qt 的逻辑坐标，跟这里的物理矩形不一定一致（缩放屏），
+    所以只拿设备名去配对，尺寸交给调用方做等比换算。
+    """
+    user32 = ctypes.windll.user32
+    result = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                                       ctypes.POINTER(_MonitorRect), ctypes.c_void_p)
+
+    def collect(hmonitor, hdc, lprc, data):
+        info = _MonitorInfoEx()
+        info.cbSize = ctypes.sizeof(_MonitorInfoEx)
+        if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            rect = info.rcMonitor
+            result.append((info.szDevice or "",
+                           (rect.left, rect.top,
+                            rect.right - rect.left, rect.bottom - rect.top)))
+        return 1
+
+    user32.EnumDisplayMonitors(0, None, callback_type(collect), 0)
+    return result
+
+
+def _grab_monitor(rect):
+    """按显示器物理矩形抓一块桌面，返回 QPixmap（物理像素，未设 dpr）。
+
+    Windows 上 QScreen.grabWindow(0) 不可靠：多显示器时经常只给回主屏的内容，
+    副屏直接是空的，于是整个截图只能截主屏。改从桌面 DC 按显示器矩形取图。
+    """
+    from PIL import ImageGrab
+    x, y, width, height = rect
+    if width <= 0 or height <= 0:
+        return None
+    image = ImageGrab.grab(bbox=(x, y, x + width, y + height), all_screens=True)
+    if image is None:
+        return None
+    image = image.convert("RGB")
+    data = image.tobytes("raw", "RGB")
+    qimage = QImage(data, image.width, image.height, image.width * 3, QImage.Format_RGB888)
+    return QPixmap.fromImage(qimage.copy())
+
+
 def capture_desktop():
     if platform.system() == "Darwin":
         from ctypes.util import find_library
@@ -3940,15 +3995,36 @@ def capture_desktop():
     desktop = QPixmap(round(geometry.width() * dpr), round(geometry.height() * dpr))
     desktop.setDevicePixelRatio(dpr)
     desktop.fill(Qt.black)
+    # 先把每块显示器单独抓下来，避免 Qt 在多屏时把内容全画成主屏
+    monitors = {}
+    if platform.system() == "Windows":
+        try:
+            for device, rect in windows_monitors():
+                grabbed = _grab_monitor(rect)
+                if grabbed is not None and not grabbed.isNull():
+                    monitors[(device or "").lower()] = grabbed
+        except Exception:
+            monitors = {}
+    missing = 0
     painter = QPainter(desktop)
     try:
         for screen in screens:
+            target = screen.geometry().translated(-geometry.topLeft())
+            grabbed = monitors.get((screen.name() or "").lower())
+            if grabbed is not None:
+                # 物理像素图按 Qt 逻辑矩形铺，缩放屏（dpr≠1）也能对齐
+                grabbed.setDevicePixelRatio(grabbed.width() / max(1, target.width()))
+                painter.drawPixmap(target, grabbed)
+                continue
             image = screen.grabWindow(0)
             if image.isNull():
-                raise ValueError("无法读取屏幕，请检查系统的屏幕录制权限")
-            painter.drawPixmap(screen.geometry().translated(-geometry.topLeft()), image)
+                missing += 1
+                continue
+            painter.drawPixmap(target, image)
     finally:
         painter.end()
+    if missing >= len(screens):
+        raise ValueError("无法读取屏幕，请检查系统的屏幕录制权限")
     return desktop, geometry
 
 
@@ -6090,6 +6166,9 @@ class ScreenshotTool(QObject):
         self.overlay.cancelled.connect(self._cancel_capture)
         self.overlay.ocr_requested.connect(self._recognize_text)
         self.overlay.show()
+        if self.overlay.geometry() != geometry:
+            # 多屏时系统偶尔会把无边框窗口卡在单块屏里，show 之后按虚拟桌面矩形硬掰回去
+            self.overlay.setGeometry(geometry)
         self.overlay.raise_()
         self.overlay.activateWindow()
         self.overlay.setFocus()

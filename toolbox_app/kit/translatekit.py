@@ -1,9 +1,9 @@
 """调用大模型做翻译：OpenAI 兼容的 /chat/completions 接口，只用标准库。
 
 不引入 openai SDK（会把 httpx + pydantic 拖进包体，多涨十几 MB），
-这里用 urllib 直接 POST。接口地址 / 模型 / API Key 都写在
-``~/.personal_toolbox/translate_settings.json``，DeepSeek、豆包（方舟）、
-OpenAI 以及任何兼容网关都能接。
+这里用 urllib 直接 POST。接口地址 / 模型 / API Key 与「文字识别 → 大模型」共用
+``~/.personal_toolbox/llm_settings.json``（见 llmkit），翻译只在
+``translate_settings.json`` 里记自己的目标语言偏好。
 """
 import hashlib
 import json
@@ -13,32 +13,21 @@ import urllib.error
 import urllib.request
 from collections import OrderedDict
 
+from toolbox_app.kit import llmkit
 from toolbox_app.kit.netkit import https_context
 
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".personal_toolbox")
-SETTINGS_PATH = os.path.join(CONFIG_DIR, "translate_settings.json")
+PREFS_PATH = os.path.join(CONFIG_DIR, "translate_settings.json")   # 只放翻译偏好
 
 LANGUAGES = ("自动", "中文", "英文", "日文", "韩文", "法文", "德文", "西班牙文", "俄文")
 
-DEFAULT_SETTINGS = {
-    "base_url": "https://api.deepseek.com/v1",
-    "model": "deepseek-chat",
-    "api_key": "",
-    "target": "自动",
-    "timeout": 40,
-}
+DEFAULT_SETTINGS = dict(llmkit.DEFAULT_SETTINGS, target="自动")
 
 # 单次请求最多塞这么多字，再长就按段落切块、逐块翻译后拼回去
 CHUNK_SIZE = 3500
 MAX_CHUNKS = 8
 
-PROVIDERS_HINT = (
-    "常见填法：\n"
-    "  DeepSeek   https://api.deepseek.com/v1   deepseek-chat\n"
-    "  豆包方舟   https://ark.cn-beijing.volces.com/api/v3   doubao-pro-32k\n"
-    "  OpenAI     https://api.openai.com/v1     gpt-4o-mini\n"
-    "  自建网关   http://192.168.1.10:8000/v1  任意模型名"
-)
+PROVIDERS_HINT = llmkit.PROVIDERS_HINT
 
 
 class TranslateError(Exception):
@@ -50,34 +39,38 @@ _CACHE_LIMIT = 200
 
 
 # ---------------- 配置 ----------------
-def load_settings():
-    settings = dict(DEFAULT_SETTINGS)
+def _load_target():
     try:
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as file:
-            saved = json.load(file)
-        if isinstance(saved, dict):
-            for key in settings:
-                if key in saved and saved[key] not in (None, ""):
-                    settings[key] = saved[key]
+        with open(PREFS_PATH, "r", encoding="utf-8") as file:
+            data = json.load(file)
     except (OSError, ValueError):
-        pass
+        return "自动"
+    value = data.get("target") if isinstance(data, dict) else None
+    return value if value in LANGUAGES else "自动"
+
+
+def load_settings():
+    """接口三件套来自公共配置，目标语言来自翻译自己的偏好文件。"""
+    settings = llmkit.load_settings()
+    settings["target"] = _load_target()
     return settings
 
 
 def save_settings(settings):
+    shared = llmkit.save_settings(settings)          # 与文字识别的大模型配置同步
+    target = settings.get("target") if settings.get("target") in LANGUAGES else _load_target()
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    data = dict(DEFAULT_SETTINGS)
-    data.update({k: v for k, v in settings.items() if k in DEFAULT_SETTINGS})
-    with open(SETTINGS_PATH, "w", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False, indent=2)
-    return data
+    try:
+        with open(PREFS_PATH, "w", encoding="utf-8") as file:
+            json.dump({"target": target}, file, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+    return dict(shared, target=target)
 
 
 def ready(settings=None):
     settings = settings or load_settings()
-    return bool((settings.get("api_key") or "").strip()
-                and (settings.get("base_url") or "").strip()
-                and (settings.get("model") or "").strip())
+    return llmkit.ready(settings)
 
 
 # ---------------- 语言判断 ----------------
@@ -204,6 +197,79 @@ def translate(text, target="自动", settings=None):
     while len(_cache) > _CACHE_LIMIT:
         _cache.popitem(last=False)
     return result
+
+
+def _ask(system, user, settings, timeout=None):
+    """一次对话请求，返回纯文本回复。"""
+    api_key = (settings.get("api_key") or "").strip()
+    base_url = (settings.get("base_url") or "").strip()
+    model = (settings.get("model") or "").strip()
+    if not (api_key and base_url and model):
+        raise TranslateError("还没配置接口：点「设置」填接口地址、模型和 API Key")
+    timeout = float(timeout or settings.get("timeout") or DEFAULT_SETTINGS["timeout"])
+    payload = {"model": model, "temperature": 0.2, "stream": False,
+               "messages": [{"role": "system", "content": system},
+                            {"role": "user", "content": user}]}
+    reply = _post(base_url, api_key, payload, timeout)
+    try:
+        return (reply["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError):
+        raise TranslateError("接口返回格式不认识：%s" % json.dumps(reply, ensure_ascii=False)[:200])
+
+
+_LINES_SYSTEM = ("你是截图翻译引擎。用户会给出带序号的若干行文本，请把每一行翻译成%s。"
+                 "严格按「序号. 译文」逐行输出，行数、序号必须与输入完全一致，"
+                 "不要合并、不要拆行、不要加任何解释；原文已是%s的行原样输出。")
+
+_LINE_RE = re.compile(r"^\s*(?:\[)?(\d+)(?:\])?\s*[.、):：]\s*(.*)$")
+
+
+def translate_lines(lines, target="中文", settings=None, timeout=None):
+    """按行翻译，返回与输入等长的列表；不需要翻的行给空串。
+
+    截图里一行英文要单独贴在它右边，所以必须保住「第几行 → 哪句译文」的对应关系：
+    一次请求把整批行按「序号. 译文」发过去，再按序号收回，个别行没回来就留空。
+    """
+    settings = settings or load_settings()
+    if not ready(settings):
+        raise TranslateError("还没配置接口：点「设置」填接口地址、模型和 API Key")
+    lines = list(lines or [])
+    results = ["" for _ in lines]
+    todo = [index for index, text in enumerate(lines)
+            if text and re.search(r"[A-Za-z]{3,}", text)]
+    if not todo:
+        return results
+    batches, batch, size = [], [], 0
+    for index in todo:
+        length = len(lines[index].strip()) + 8
+        if batch and (size + length > CHUNK_SIZE or len(batch) >= 30):
+            batches.append(batch)
+            batch, size = [], 0
+        batch.append(index)
+        size += length
+    if batch:
+        batches.append(batch)
+    if len(batches) > MAX_CHUNKS:
+        raise TranslateError("这个区域的行数太多了，缩小选区分几次翻译")
+    system = _LINES_SYSTEM % (target, target)
+    for batch in batches:
+        payload_text = "\n".join("%d. %s" % (n + 1, lines[index].strip())
+                                 for n, index in enumerate(batch))
+        digest = hashlib.sha1(("%s\x00lines\x00%s" % (target, payload_text)).encode("utf-8")).hexdigest()
+        content = _cache.get(digest)
+        if content is None:
+            content = _ask(system, payload_text, settings, timeout)
+            _cache[digest] = content
+            while len(_cache) > _CACHE_LIMIT:
+                _cache.popitem(last=False)
+        mapping = {}
+        for row in (content or "").splitlines():
+            match = _LINE_RE.match(row)
+            if match:
+                mapping[int(match.group(1))] = match.group(2).strip()
+        for n, index in enumerate(batch):
+            results[index] = mapping.get(n + 1, "")
+    return results
 
 
 def clear_cache():

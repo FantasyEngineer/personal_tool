@@ -146,14 +146,16 @@ from toolbox_app.kit.translatekit import (
     LANGUAGES as TRANSLATE_LANGUAGES, PROVIDERS_HINT as TRANSLATE_PROVIDERS_HINT,
     TranslateError, load_settings as translate_load_settings, pick_target as translate_pick_target,
     save_settings as translate_save_settings, translate as translate_text,
+    translate_lines as translate_lines,
 )
 from toolbox_app.kit.ocrkit import (
     OCR_ENGINE_LABELS, rapidocr_available, rapidocr_version, ocr_runtime_root,
     ocr_runtime_abi_issue, ocr_runtime_site, ocr_runtime_mismatch, rapidocr_engine,
     reset_ocr_runtime_cache, fetch_ocr_runtime_info,
     extract_runtime_zip, file_sha256, join_ocr_spans, run_ocr, ocr_mode_hint,
-    ocr_llm_ready, load_ocr_settings, save_ocr_settings,
+    ocr_llm_ready, load_ocr_settings, save_ocr_settings, run_translate_ocr,
 )
+from toolbox_app.kit import llmkit
 from toolbox_app.kit.s3kit import (
     load_s3_settings, save_s3_settings, s3_test, s3_make_bucket, s3_list_buckets,
     s3_put_object, s3_list_objects, s3_get_object_bytes,
@@ -4315,13 +4317,18 @@ def warm_rapidocr():
 
 
 class ScreenshotOcrWorker(QThread):
-    """截图所选区域文字识别：按设置选定的引擎执行，返回带词框的版面结果。"""
+    """截图所选区域文字识别，返回带词框的版面结果。
+
+    普通识别按设置里选定的引擎执行；``translate=True`` 时走翻译专用链路：
+    先本地 OCR（设置里选的优先），拿不到文字再由大模型直接读图兜底。
+    """
 
     result_ready = pyqtSignal(object, str, str)
 
-    def __init__(self, image, parent):
+    def __init__(self, image, parent, translate=False):
         super().__init__(parent)
         self.image = image if isinstance(image, QImage) else image.toImage()
+        self.translate = bool(translate)
         self._cancelled = threading.Event()
         self._process = None
 
@@ -4335,7 +4342,10 @@ class ScreenshotOcrWorker(QThread):
                 pass
 
     def run(self):
-        layout, source, error = run_ocr(self.image, self._cancelled, self._register_process)
+        if self.translate:
+            layout, source, error = run_translate_ocr(self.image, self._cancelled, self._register_process)
+        else:
+            layout, source, error = run_ocr(self.image, self._cancelled, self._register_process)
         if layout is not None and not layout.get("lines"):
             error = error or "未识别到文字。"
         if not self._cancelled.is_set():
@@ -4343,6 +4353,40 @@ class ScreenshotOcrWorker(QThread):
 
     def _register_process(self, process):
         self._process = process
+
+
+class ScreenshotTranslateWorker(QThread):
+    """把截图 OCR 出来的每一行翻成中文，返回 (行号, 译文) 列表。"""
+
+    result_ready = pyqtSignal(object, str)
+
+    def __init__(self, lines, parent):
+        super().__init__(parent)
+        self.lines = list(lines)
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        self._cancelled.set()
+
+    def run(self):
+        try:
+            translated = translate_lines(self.lines, "中文")
+        except TranslateError as exc:
+            if not self._cancelled.is_set():
+                self.result_ready.emit([], str(exc))
+            return
+        except Exception as exc:
+            if not self._cancelled.is_set():
+                self.result_ready.emit([], "翻译失败：%s" % exc)
+            return
+        if self._cancelled.is_set():
+            return
+        pairs = []
+        for index, text in enumerate(translated):
+            original = (self.lines[index] or "").strip()
+            if text and text != original:
+                pairs.append((index, text))
+        self.result_ready.emit(pairs, "")
 
 
 class KeyStateWatcher(QObject):
@@ -4400,6 +4444,7 @@ class CaptureOverlay(QWidget):
     captured = pyqtSignal(QPixmap, str, QRect)
     cancelled = pyqtSignal()
     ocr_requested = pyqtSignal(QPixmap)
+    translate_requested = pyqtSignal(QPixmap)
     LOUPE_SOURCE = 15
     LOUPE_ZOOM = 10
 
@@ -4423,6 +4468,8 @@ class CaptureOverlay(QWidget):
         self._ocr_mode = False     # 识别完成后的取字模式：选区内拖选文字复制
         self._ocr_spans = []       # [(行号, QRectF, 词框)]，窗口坐标
         self._ocr_line_texts = []  # 每行原文，用于保留英文词间空格
+        self._ocr_translations = []  # [(行号, 中文译文)]，就地贴在每行右侧
+        self._ocr_line_boxes = {}    # 行号 → 该行词框并集（窗口坐标）
         self._ocr_selected = []    # 被选中的词框下标
         self._ocr_text_origin = None
         self._text_editor = None   # 就地文字输入框（文字模式下点击选区直接输入）
@@ -4460,7 +4507,9 @@ class CaptureOverlay(QWidget):
         self.tool_buttons = {}
         for name, tip in (("select", "移动 / 调整选区"), ("rectangle", "矩形"), ("arrow", "箭头"),
                           ("pen", "画笔"), ("text", "文字 · 点击选区直接输入，按住已有文字可拖动"), ("undo", "撤销 · Ctrl+Z"),
-                          ("redo", "重做 · Ctrl+Shift+Z"), ("ocr", "识别文字 · Ctrl+O · 识别后框内拖选即可复制"),
+                          ("redo", "重做 · Ctrl+Shift+Z"),
+                          ("translate", "翻译文字 · Ctrl+Shift+O · 识别英文后把中文直接盖在原文上"),
+                          ("ocr", "识别文字 · Ctrl+O · 识别后框内拖选即可复制"),
                           ("save", "保存 PNG · Ctrl+S"), ("pin", "贴到桌面 · Ctrl+T · 不改剪贴板"),
                           ("copy", "复制并完成 · Enter / Ctrl+C"), ("cancel", "取消 · Esc")):
             button = QPushButton()
@@ -4479,6 +4528,8 @@ class CaptureOverlay(QWidget):
                 button.clicked.connect(self._redo_annotation)
             elif name == "ocr":
                 button.clicked.connect(self._start_ocr)
+            elif name == "translate":
+                button.clicked.connect(self._start_translate)
             elif name == "cancel":
                 button.clicked.connect(self.close)
             else:
@@ -4702,6 +4753,13 @@ class CaptureOverlay(QWidget):
             painter.drawLine(18, 18, 18, 14)
             painter.setFont(ui_font(9, 11, True))
             painter.drawText(QRect(3, 3, 14, 14), Qt.AlignCenter, "A")
+        elif name == "translate":
+            painter.setFont(ui_font(7, 9, True))
+            painter.drawText(QRect(0, 1, 8, 9), Qt.AlignCenter, "A")
+            painter.setFont(ui_font(8, 10, True))
+            painter.drawText(QRect(10, 6, 10, 11), Qt.AlignCenter, "文")
+            painter.drawLine(3, 16, 8, 16)
+            painter.drawLine(6, 14, 8, 16)
         elif name == "save":
             painter.drawRect(QRectF(3, 3, 14, 14))
             painter.drawRect(QRectF(6, 3, 8, 5))
@@ -4788,25 +4846,87 @@ class CaptureOverlay(QWidget):
         self._position_toolbar()
         self.ocr_requested.emit(crop_desktop(self.desktop, self._selection))
 
-    def set_ocr_result(self, layout, source, error):
-        self._set_ocr_busy(False)
+    def _start_translate(self):
+        """识别所选区域，再把英文逐行翻成中文，直接盖在对应行的原文上。"""
+        if self._selection.isEmpty() or self._ocr_busy or self._origin is not None:
+            return
+        self._confirm_text_editor()
+        self._exit_ocr_mode()
+        settings = translate_load_settings()
+        if not (settings.get("api_key") or "").strip():
+            self.ocr_status.setText("翻译要先配接口：主界面「配置」→「大模型」填接口地址、模型和 API Key")
+            self.ocr_status.show()
+            self._position_toolbar()
+            return
+        self.ocr_status.setText("正在识别并翻译所选区域… · 先本地 OCR，识别不出再让大模型读图 · Esc 取消")
+        self.ocr_status.show()
+        self._set_ocr_busy(True)
+        self._position_toolbar()
+        self.translate_requested.emit(crop_desktop(self.desktop, self._selection))
+
+    def set_ocr_result(self, layout, source, error, keep_busy=False):
+        if not keep_busy:
+            self._set_ocr_busy(False)
         if layout is None or error:
+            self._set_ocr_busy(False)
             self.ocr_status.setText("识别失败：" + error if error else "识别失败，请调整选区后重试。")
             self._position_toolbar()
             return
         spans, line_texts = self._layout_spans(layout)
         if not spans:
+            self._set_ocr_busy(False)
             self.ocr_status.setText("未识别到文字，请调整选区或放大原页面后重试。")
             self._position_toolbar()
             return
         self._ocr_line_texts = line_texts
         self._ocr_spans = spans
         self._ocr_selected = []
+        self._ocr_translations = []
+        self._ocr_line_boxes = {}
         self._ocr_mode = True
         self.setCursor(Qt.IBeamCursor)
-        self.ocr_status.setText("%s 识别到 %d 段文字 · 选区内拖选复制 · Esc 返回调整" % (source, len(spans)))
+        if keep_busy:
+            self.ocr_status.setText("%s 识别到 %d 段文字 · 正在翻译…" % (source, len(spans)))
+        else:
+            self.ocr_status.setText("%s 识别到 %d 段文字 · 选区内拖选复制 · Esc 返回调整" % (source, len(spans)))
         self._position_toolbar()
         self.update()
+
+    def set_translations(self, pairs, error=""):
+        """贴回译文：pairs 是 [(行号, 中文)]，按行号算好该行词框的并集。"""
+        self._set_ocr_busy(False)
+        self._ocr_translations = []
+        self._ocr_line_boxes = {}
+        if error:
+            self.ocr_status.setText("翻译失败：" + error)
+        elif not pairs:
+            self.ocr_status.setText("没有可翻译的英文（或译文与原文相同）· Esc 返回")
+        else:
+            self._ocr_translations = list(pairs)
+            for line_no, box, _span in self._ocr_spans:
+                merged = self._ocr_line_boxes.get(line_no)
+                self._ocr_line_boxes[line_no] = box if merged is None else merged.united(box)
+            self.ocr_status.setText("已翻译 %d 行 · 中文盖在原文上 · Esc 返回调整" % len(pairs))
+        self._position_toolbar()
+        self.update()
+
+    def ocr_line_texts(self):
+        """逐行原文：优先用引擎给的整行文本（RapidOCR/系统 OCR），没有就从词框拼（大模型识别）。"""
+        if self._ocr_line_texts:
+            return list(self._ocr_line_texts)
+        rows = {}
+        for line_no, _box, span in self._ocr_spans:
+            rows.setdefault(line_no, []).append(str(span.get("t") or ""))
+        texts = []
+        for key in sorted(rows):
+            merged = ""
+            for piece in rows[key]:
+                if merged and piece and merged[-1].isascii() and merged[-1].isalnum() \
+                        and piece[0].isascii() and piece[0].isalnum():
+                    merged += " "
+                merged += piece
+            texts.append(merged.strip())
+        return texts
 
     def _layout_spans(self, layout):
         """把识别结果坐标（像素或归一化）映射到窗口坐标：选区图对应 _selection 区域。"""
@@ -4868,6 +4988,8 @@ class CaptureOverlay(QWidget):
         self._ocr_text_origin = None
         self._ocr_spans = []
         self._ocr_line_texts = []
+        self._ocr_translations = []
+        self._ocr_line_boxes = {}
         self._ocr_selected = []
         self.setCursor(Qt.SizeAllCursor if self._mode == "select" and not self._selection.isEmpty() else Qt.CrossCursor)
         self.update()
@@ -4927,6 +5049,41 @@ class CaptureOverlay(QWidget):
                 painter.drawText(points[0] + QPointF(0, painter.fontMetrics().ascent()), item["text"])
         painter.restore()
 
+    def _draw_translations(self, painter):
+        """中文译文直接盖在原文上：深色圆角块遮住该行原文，中文写在块里。"""
+        if not self._ocr_translations:
+            return
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        for line_no, text in self._ocr_translations:
+            box = self._ocr_line_boxes.get(line_no)
+            if box is None:
+                continue
+            cover = QRect(int(box.left()) - 4, int(box.top()) - 2,
+                          int(box.width()) + 8, int(box.height()) + 4).intersected(self.rect())
+            if cover.width() < 12 or cover.height() < 10:
+                continue
+            shown = (text or "").replace("\n", " ").strip()
+            if not shown:
+                continue
+            # 字号先按行高估，写不下再逐像素缩，最后才省略
+            size = max(9, min(16, int(cover.height() * 0.74)))
+            while size > 8:
+                painter.setFont(ui_font(size, size))
+                if painter.fontMetrics().horizontalAdvance(shown) <= cover.width() - 10:
+                    break
+                size -= 1
+            painter.setFont(ui_font(size, size))
+            metrics = painter.fontMetrics()
+            if metrics.horizontalAdvance(shown) > cover.width() - 8:
+                shown = metrics.elidedText(shown, Qt.ElideRight, cover.width() - 8)
+            painter.setBrush(QColor(28, 34, 46))   # 不透明，才能把下面的原文彻底盖住
+            painter.drawRoundedRect(cover, 4, 4)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(cover.adjusted(4, 0, -4, 0), Qt.AlignCenter, shown)
+            painter.setPen(Qt.NoPen)
+        painter.restore()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.drawPixmap(0, 0, self.desktop)
@@ -4962,6 +5119,7 @@ class CaptureOverlay(QWidget):
             for index in self._ocr_selected:
                 painter.drawRoundedRect(self._ocr_spans[index][1].adjusted(-1, -1, 1, 1), 2, 2)
             painter.restore()
+            self._draw_translations(painter)
             painter.setPen(QPen(QColor("#2684FF"), 1))
             painter.drawRect(self._selection.adjusted(0, 0, -1, -1))
             if self._mode == "select" and not self._ocr_busy and not self._ocr_mode:
@@ -4981,7 +5139,7 @@ class CaptureOverlay(QWidget):
             text = "框内拖选文字松开即复制 · Esc 返回调整选区"
         elif not self._selection.isEmpty():
             dpr = self.desktop.devicePixelRatio()
-            text = "%s × %s px · 拖动调整 · Enter 复制 · Ctrl+O 识别文字 · Ctrl+T 贴图" % (
+            text = "%s × %s px · 拖动调整 · Enter 复制 · Ctrl+O 识别文字 · Ctrl+Shift+O 翻译 · Ctrl+T 贴图" % (
                 round(self._selection.width() * dpr), round(self._selection.height() * dpr))
         width = painter.fontMetrics().horizontalAdvance(text) + 24
         hint = QRect(area.x() + 16, area.y() + 16, width, 30)
@@ -5306,6 +5464,8 @@ class CaptureOverlay(QWidget):
             self._handle_escape()
         elif self._ocr_busy:
             return
+        elif mods & Qt.ControlModifier and mods & Qt.ShiftModifier and key == Qt.Key_O:
+            self._start_translate()
         elif mods & Qt.ControlModifier and key == Qt.Key_O:
             self._start_ocr()
         elif self._ocr_mode and mods & Qt.ControlModifier and key == Qt.Key_C:
@@ -6118,6 +6278,8 @@ class ScreenshotTool(QObject):
         self.pins = []
         self._ocr_worker = None
         self._ocr_workers = []
+        self._translate_worker = None
+        self._pending_translate = False
         self._restore_windows = []
         self._auto_copy = False
         self._prev_pid = None
@@ -6170,6 +6332,7 @@ class ScreenshotTool(QObject):
         self.overlay.captured.connect(self._finish_capture)
         self.overlay.cancelled.connect(self._cancel_capture)
         self.overlay.ocr_requested.connect(self._recognize_text)
+        self.overlay.translate_requested.connect(self._begin_translate)
         self.overlay.show()
         if self.overlay.geometry() != geometry:
             # 多屏时系统偶尔会把无边框窗口卡在单块屏里，show 之后按虚拟桌面矩形硬掰回去
@@ -6206,8 +6369,8 @@ class ScreenshotTool(QObject):
         self._prev_hwnd = None
         self._prev_own = True
 
-    def _recognize_text(self, image):
-        worker = ScreenshotOcrWorker(image, self)
+    def _recognize_text(self, image, translate=False):
+        worker = ScreenshotOcrWorker(image, self, translate=translate)
         self._ocr_worker = worker
         self._ocr_workers.append(worker)
         worker.result_ready.connect(self._ocr_result)
@@ -6217,7 +6380,36 @@ class ScreenshotTool(QObject):
     def _ocr_result(self, layout, source, error):
         if self.sender() is self._ocr_worker and self.overlay is not None:
             self._ocr_worker = None
-            self.overlay.set_ocr_result(layout, source, error)
+            translating = self._pending_translate
+            self._pending_translate = False
+            self.overlay.set_ocr_result(layout, source, error, keep_busy=translating)
+            if translating:
+                lines = list(self.overlay.ocr_line_texts() or []) if self.overlay is not None else []
+                if layout is None or error:
+                    # 识别阶段就失败了：状态行已写明原因，别再覆盖成「没有可翻译的英文」
+                    self.overlay._set_ocr_busy(False)
+                elif not lines:
+                    self.overlay.set_translations([], "")
+                else:
+                    self._start_translation(lines)
+
+    def _begin_translate(self, image):
+        """翻译：先本地 OCR 拿逐行原文，识别不出才让大模型直接读图，然后翻译文字。"""
+        self._pending_translate = True
+        self._recognize_text(image, translate=True)
+
+    def _start_translation(self, lines):
+        worker = ScreenshotTranslateWorker(lines, self)
+        self._translate_worker = worker
+        self._ocr_workers.append(worker)
+        worker.result_ready.connect(self._translation_result)
+        worker.finished.connect(self._ocr_worker_finished)
+        worker.start()
+
+    def _translation_result(self, pairs, error):
+        if self.sender() is self._translate_worker and self.overlay is not None:
+            self._translate_worker = None
+            self.overlay.set_translations(pairs, error)
 
     def _ocr_worker_finished(self):
         worker = self.sender()
@@ -6228,6 +6420,10 @@ class ScreenshotTool(QObject):
         worker, self._ocr_worker = self._ocr_worker, None
         if worker is not None:
             worker.cancel()
+        self._pending_translate = False
+        translate_worker, self._translate_worker = self._translate_worker, None
+        if translate_worker is not None:
+            translate_worker.cancel()
 
     def _cancel_capture(self):
         self._cancel_ocr()
@@ -13533,7 +13729,9 @@ class TranslateSettingsDialog(QDialog):
         form.addRow("超时", self.timeout_spin)
         layout.addLayout(form)
 
-        hint = QLabel(TRANSLATE_PROVIDERS_HINT + "\n配置只保存在本机 ~/.personal_toolbox/translate_settings.json")
+        hint = QLabel(TRANSLATE_PROVIDERS_HINT +
+                      "\n这份配置是公共的：文字识别选「大模型识别」时用的也是它，改一处两边同步。\n"
+                      "保存在本机 ~/.personal_toolbox/llm_settings.json（设置 → 大模型 里也能改）")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #80868B; font-size: 11px;")
         layout.addWidget(hint)
@@ -14632,7 +14830,7 @@ TOOL_TIPS = {
     "正则测试": "功能：常用正则预设 · 实时匹配与高亮",
     "生成器": "页签：二维码 / 条形码 / UUID / 随机数",
     "颜色转换": "功能：颜色选择器 · HEX / RGB / RGBA / HSL / HSV / CMYK 互转",
-    "截图": "功能：区域截屏 · 识别文字 · 识别后框内拖选即复制 · 像素放大镜 · HEX / RGB 取色 · 复制颜色 · 调整选区 · 矩形 / 箭头 / 画笔 / 文字标注 · 截图自动复制 · 剪贴板贴图 · 桌面置顶 · 缩放 / 透明度 · 隐藏显示全部贴图",
+    "截图": "功能：区域截屏 · 识别文字 · 一键翻译所选英文（中文直接盖在原文位置）· 识别后框内拖选即复制 · 像素放大镜 · HEX / RGB 取色 · 复制颜色 · 调整选区 · 矩形 / 箭头 / 画笔 / 文字标注 · 截图自动复制 · 剪贴板贴图 · 桌面置顶 · 缩放 / 透明度 · 隐藏显示全部贴图",
     "长截图": "功能：框选区域后自动滚动逐帧抓拍并拼成长图 · 可暂停自动滚动自己滚，空格抓拍 · 回车完成 · Esc 取消 · 结果可复制或保存 PNG",
     "文本工具": "页签：处理与统计（排序 · 去重 · uniq -c · 命名风格 · 合并拆分 · SQL IN · 选区实时统计 · 编码字节 · 不可见字符）/ 文本对比（行内高亮 · 忽略空白/大小写 · 差异跳转 · unified diff）",
     "Cron 表达式": "页签：执行计划 / 书写规范",
@@ -16209,6 +16407,26 @@ class SectionOrderWindow(QMainWindow):
             super().keyPressEvent(event)
 
 
+class _LlmProbeWorker(QThread):
+    """设置页「测试连通」：发一句话让模型翻一下，确认地址 / Key / 模型都能用。"""
+
+    result_ready = pyqtSignal(bool, str)
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self._settings = settings
+
+    def run(self):
+        try:
+            reply = translate_text("Hello, this is a connection test.", "中文", dict(self._settings))
+        except Exception as exc:
+            self.result_ready.emit(False, "失败 · %s" % exc)
+            return
+        reply = (reply or "").strip().replace("\n", " ")
+        self.result_ready.emit(True, "通过 · 模型 %s 回了「%s」" % (self._settings.get("model") or "-",
+                                                             reply[:24] or "-"))
+
+
 class SettingsWindow(QMainWindow):
 
     REPO_URL = "https://github.com/FantasyEngineer/personal_tool"
@@ -16338,7 +16556,9 @@ class SettingsWindow(QMainWindow):
         layout.addStretch()
         general_scroll.setWidget(general_content)
         general_outer.addWidget(general_scroll)
+        self._llm_probe = None
         self._build_shortcuts_page()
+        self._build_llm_page()
         self._build_ocr_page()
         self._build_s3_page()
         self.tabs.currentChanged.connect(self._sync_hotkeys)
@@ -16497,6 +16717,171 @@ class SettingsWindow(QMainWindow):
             return
         main.show_s3_browser()
 
+    def _build_llm_page(self):
+        """大模型的接口配置：文字识别（大模型）与翻译共用这一份。"""
+        page = QWidget()
+        page.setStyleSheet("background: #FFFFFF; border-radius: 12px;")
+        self.llm_page = page
+        self.tabs.addTab(page, "大模型")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(18, 16, 18, 14)
+        page_layout.setSpacing(10)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setStyleSheet("background: #FFFFFF;")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        scroll.setWidget(content)
+        page_layout.addWidget(scroll, 1)
+
+        layout.addWidget(self._group_title("大模型接口"))
+        hint = QLabel("一份配置两处共用：「文字识别 → 大模型识别」和「翻译」都走这里，改一次两边同时生效。\n"
+                      "配置存在本机 ~/.personal_toolbox/llm_settings.json，API Key 明文保存，别同步到仓库里。")
+        hint.setWordWrap(True)
+        hint.setContentsMargins(14, 0, 0, 0)
+        hint.setStyleSheet("color: #697386; font-size: 12px;")
+        layout.addWidget(hint)
+
+        form = QVBoxLayout()
+        form.setContentsMargins(14, 0, 0, 0)
+        form.setSpacing(10)
+        self.llm_base_edit = QLineEdit()
+        self.llm_base_edit.setPlaceholderText("https://api.deepseek.com/v1")
+        self.llm_model_edit = QLineEdit()
+        self.llm_model_edit.setPlaceholderText("deepseek-chat / qwen-vl-max / gpt-4o-mini")
+        self.llm_key_edit = QLineEdit()
+        self.llm_key_edit.setEchoMode(QLineEdit.Password)
+        self.llm_key_edit.setPlaceholderText("sk-…")
+        for edit in (self.llm_base_edit, self.llm_model_edit, self.llm_key_edit):
+            edit.textChanged.connect(self._refresh_llm_state)
+        form.addWidget(self._settings_field("接口地址", self.llm_base_edit))
+        form.addWidget(self._settings_field("模型", self.llm_model_edit))
+        form.addWidget(self._settings_field("API Key", self.llm_key_edit))
+        layout.addLayout(form)
+
+        timeout_row = QHBoxLayout()
+        timeout_row.setContentsMargins(14, 0, 0, 0)
+        timeout_row.setSpacing(8)
+        timeout_label = QLabel("超时")
+        timeout_label.setFixedWidth(64)
+        timeout_label.setStyleSheet("color: #52627A; font-size: 12px;")
+        timeout_row.addWidget(timeout_label)
+        self.llm_timeout_spin = QSpinBox()
+        self.llm_timeout_spin.setRange(5, 300)
+        self.llm_timeout_spin.setSuffix(" 秒")
+        self.llm_timeout_spin.setFixedWidth(96)
+        timeout_row.addWidget(self.llm_timeout_spin)
+        timeout_row.addStretch()
+        layout.addLayout(timeout_row)
+
+        providers = QLabel(TRANSLATE_PROVIDERS_HINT)
+        providers.setWordWrap(True)
+        providers.setContentsMargins(14, 0, 0, 0)
+        providers.setStyleSheet("color: #697386; font-size: 12px;")
+        layout.addWidget(providers)
+
+        self.llm_state = QLabel()
+        self.llm_state.setWordWrap(True)
+        self.llm_state.setContentsMargins(14, 0, 0, 0)
+        self.llm_state.setStyleSheet("color: #697386; font-size: 12px;")
+        layout.addWidget(self.llm_state)
+        layout.addStretch()
+
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(14, 0, 0, 0)
+        buttons.setSpacing(8)
+        test = QPushButton("测试连通")
+        test.setFixedSize(96, 32)
+        test.setCursor(QCursor(Qt.PointingHandCursor))
+        test.setStyleSheet(_secondary_btn())
+        test.clicked.connect(self._test_llm)
+        buttons.addWidget(test)
+        buttons.addStretch()
+        save = QPushButton("保存")
+        save.setFixedSize(96, 32)
+        save.setStyleSheet(_primary_btn())
+        save.setCursor(QCursor(Qt.PointingHandCursor))
+        save.clicked.connect(self._save_llm)
+        buttons.addWidget(save)
+        page_layout.addLayout(buttons)
+        self._load_llm()
+
+    def _current_llm_settings(self):
+        return {"base_url": self.llm_base_edit.text().strip(),
+                "model": self.llm_model_edit.text().strip(),
+                "api_key": self.llm_key_edit.text().strip(),
+                "timeout": self.llm_timeout_spin.value()}
+
+    def _load_llm(self):
+        settings = llmkit.load_settings()
+        self.llm_base_edit.setText(settings.get("base_url") or "")
+        self.llm_model_edit.setText(settings.get("model") or "")
+        self.llm_key_edit.setText(settings.get("api_key") or "")
+        self.llm_timeout_spin.setValue(int(settings.get("timeout") or 40))
+        self._refresh_llm_state()
+
+    def _refresh_llm_state(self, *_):
+        ready = llmkit.ready(self._current_llm_settings())
+        self.llm_state.setText("三项都填全了，文字识别和翻译都能直接用。"
+                               if ready else
+                               "接口地址、模型、API Key 要全部填写，否则识别 / 翻译会提示去补。")
+        self.llm_state.setStyleSheet("color: #188038; font-size: 12px;" if ready
+                                     else "color: #B26A00; font-size: 12px;")
+        self._sync_ocr_llm_labels()
+
+    def _sync_ocr_llm_labels(self):
+        """大模型页改动后，顺手刷新文字识别页里的引用状态。"""
+        if hasattr(self, "ocr_llm_state"):
+            self._refresh_local_state()
+            self._refresh_ocr_source()
+
+    def _goto_llm_page(self, *_):
+        self.tabs.setCurrentWidget(self.llm_page)
+
+    def _save_llm(self):
+        settings = self._current_llm_settings()
+        if not settings["base_url"] or not settings["model"]:
+            self.llm_state.setText("接口地址和模型不能为空。")
+            self.llm_state.setStyleSheet("color: #C62828; font-size: 12px;")
+            return
+        try:
+            llmkit.save_settings(settings)
+        except OSError as exc:
+            self.llm_state.setText("保存失败：%s" % exc)
+            self.llm_state.setStyleSheet("color: #C62828; font-size: 12px;")
+            return
+        self._refresh_llm_state()
+        if llmkit.ready(settings):
+            self.llm_state.setText("已保存，文字识别（大模型）和翻译都立即生效。")
+            self.llm_state.setStyleSheet("color: #188038; font-size: 12px;")
+        else:
+            self.llm_state.setText("已保存，但 API Key 还空着，识别 / 翻译会提示去补。")
+            self.llm_state.setStyleSheet("color: #B26A00; font-size: 12px;")
+
+    def _test_llm(self):
+        settings = self._current_llm_settings()
+        if not llmkit.ready(settings):
+            self.llm_state.setText("先填全接口地址、模型和 API Key 再测。")
+            self.llm_state.setStyleSheet("color: #B26A00; font-size: 12px;")
+            return
+        if self._llm_probe is not None:
+            return
+        self.llm_state.setText("正在请求模型…")
+        self.llm_state.setStyleSheet("color: #697386; font-size: 12px;")
+        self._llm_probe = _LlmProbeWorker(dict(settings), self)
+        self._llm_probe.result_ready.connect(self._llm_probe_done)
+        self._llm_probe.start()
+
+    def _llm_probe_done(self, ok, message):
+        self.llm_state.setText(message)
+        self.llm_state.setStyleSheet("color: #188038; font-size: 12px;" if ok
+                                     else "color: #C62828; font-size: 12px;")
+        self._llm_probe = None
+
     def _build_ocr_page(self):
         page = QWidget()
         page.setStyleSheet("background: #FFFFFF; border-radius: 12px;")
@@ -16526,7 +16911,7 @@ class SettingsWindow(QMainWindow):
         self.ocr_mode_group = QButtonGroup(self)
         self.ocr_system_radio = QRadioButton("本地：系统 OCR（本机自带，免下载；中文识别需系统已装中文语言包）")
         self.ocr_rapidocr_radio = QRadioButton("本地：RapidOCR 离线引擎（需先下载运行库，约 100 MB）")
-        self.ocr_llm_radio = QRadioButton("大模型识别（需填写接口地址 / API Key / 模型，按调用计费）")
+        self.ocr_llm_radio = QRadioButton("大模型识别（用「大模型」页里配好的接口，按调用计费）")
         for radio in (self.ocr_system_radio, self.ocr_rapidocr_radio, self.ocr_llm_radio):
             radio.setContentsMargins(14, 0, 0, 0)
             radio.setCursor(QCursor(Qt.PointingHandCursor))
@@ -16553,28 +16938,19 @@ class SettingsWindow(QMainWindow):
 
         layout.addWidget(self.ocr_llm_radio)
         llm_box = QWidget()
-        llm_layout = QVBoxLayout(llm_box)
-        llm_layout.setContentsMargins(14, 2, 4, 2)
-        llm_layout.setSpacing(8)
-        form = QVBoxLayout()
-        form.setSpacing(8)
-        self.ocr_base_edit = QLineEdit()
-        self.ocr_base_edit.setPlaceholderText("https://api.openai.com/v1")
-        self.ocr_key_edit = QLineEdit()
-        self.ocr_key_edit.setEchoMode(QLineEdit.Password)
-        self.ocr_key_edit.setPlaceholderText("sk-…")
-        self.ocr_model_edit = QLineEdit()
-        self.ocr_model_edit.setPlaceholderText("gpt-4o-mini")
-        for edit in (self.ocr_base_edit, self.ocr_key_edit, self.ocr_model_edit):
-            edit.textChanged.connect(self._refresh_ocr_source)
-        form.addWidget(self._settings_field("接口地址", self.ocr_base_edit))
-        form.addWidget(self._settings_field("API Key", self.ocr_key_edit))
-        form.addWidget(self._settings_field("模型", self.ocr_model_edit))
-        llm_layout.addLayout(form)
+        llm_row = QHBoxLayout(llm_box)
+        llm_row.setContentsMargins(14, 0, 4, 2)
+        llm_row.setSpacing(8)
         self.ocr_llm_state = QLabel()
         self.ocr_llm_state.setWordWrap(True)
         self.ocr_llm_state.setStyleSheet("color: #57606A; font-size: 12px;")
-        llm_layout.addWidget(self.ocr_llm_state)
+        llm_row.addWidget(self.ocr_llm_state, 1)
+        self.ocr_llm_configure = QPushButton("去配置")
+        self.ocr_llm_configure.setFixedSize(76, 26)
+        self.ocr_llm_configure.setCursor(QCursor(Qt.PointingHandCursor))
+        self.ocr_llm_configure.setStyleSheet(_secondary_btn())
+        self.ocr_llm_configure.clicked.connect(self._goto_llm_page)
+        llm_row.addWidget(self.ocr_llm_configure)
         layout.addWidget(llm_box)
 
         layout.addWidget(self._group_title("识别结果"))
@@ -16611,10 +16987,10 @@ class SettingsWindow(QMainWindow):
         return "system"
 
     def _current_ocr_settings(self):
-        return {"mode": self._selected_ocr_mode(),
-                "base_url": self.ocr_base_edit.text().strip(),
-                "api_key": self.ocr_key_edit.text().strip(),
-                "model": self.ocr_model_edit.text().strip()}
+        settings = {"mode": self._selected_ocr_mode()}
+        settings.update({key: value for key, value in llmkit.load_settings().items()
+                         if key in ("base_url", "api_key", "model")})
+        return settings
 
     def _load_ocr(self):
         settings = load_ocr_settings()
@@ -16623,9 +16999,6 @@ class SettingsWindow(QMainWindow):
                   "llm": self.ocr_llm_radio}
         radio = radios.get(settings["mode"], self.ocr_system_radio)
         radio.setChecked(True)
-        self.ocr_base_edit.setText(settings["base_url"])
-        self.ocr_key_edit.setText(settings["api_key"])
-        self.ocr_model_edit.setText(settings["model"])
         self._refresh_local_state()
         self._refresh_ocr_source()
         self.ocr_feedback.clear()
@@ -16645,12 +17018,13 @@ class SettingsWindow(QMainWindow):
                                              "截图识别过程中不会自动下载。")
             self.ocr_local_state.setStyleSheet("color: #B26A00; font-size: 12px;")
             self.ocr_local_download.setVisible(True)
-        ready = ocr_llm_ready(self._current_ocr_settings())
-        if ready:
-            self.ocr_llm_state.setText("接口参数已填写完整，可直接识别。")
+        shared = llmkit.load_settings()
+        if llmkit.ready(shared):
+            self.ocr_llm_state.setText("使用「大模型」页的配置：%s · %s（与翻译共用）"
+                                       % (shared.get("model") or "-", shared.get("base_url") or "-"))
             self.ocr_llm_state.setStyleSheet("color: #188038; font-size: 12px;")
         else:
-            self.ocr_llm_state.setText("接口地址、API Key、模型需全部填写，否则识别时会提示去补。")
+            self.ocr_llm_state.setText("「大模型」页还没配全接口地址 / API Key / 模型，选中它会提示去补。")
             self.ocr_llm_state.setStyleSheet("color: #B26A00; font-size: 12px;")
 
     def _download_ocr_runtime(self):
@@ -16677,10 +17051,11 @@ class SettingsWindow(QMainWindow):
             if not rapidocr_available():
                 text += " · 运行库未下载，识别时会提示先下载"
         elif mode == "llm":
-            if not ocr_llm_ready(settings):
-                text += " · 接口参数未填全，识别时会提示去补"
+            shared = llmkit.load_settings()
+            if not llmkit.ready(shared):
+                text += " · 「大模型」页配置未填全，识别时会提示去补"
             else:
-                text += " · 模型 %s" % settings["model"]
+                text += " · 模型 %s（与翻译共用）" % (shared.get("model") or "-")
         else:
             text += " · 免下载、无需配置"
         self.ocr_source_label.setText(text)
@@ -16698,8 +17073,8 @@ class SettingsWindow(QMainWindow):
         if mode == "rapidocr" and not rapidocr_available():
             self.ocr_feedback.setText("已保存。本地运行库尚未下载，识别时会提示，可点上方「下载引擎」下载。")
             self.ocr_feedback.setStyleSheet("color: #B26A00; font-size: 12px;")
-        elif mode == "llm" and not ocr_llm_ready(settings):
-            self.ocr_feedback.setText("已保存。接口地址、API Key、模型未填全，识别时会提示回这里补全。")
+        elif mode == "llm" and not llmkit.ready():
+            self.ocr_feedback.setText("已保存。还需在「大模型」页把接口地址 / API Key / 模型配全，否则识别时会提示。")
             self.ocr_feedback.setStyleSheet("color: #B26A00; font-size: 12px;")
         else:
             self.ocr_feedback.setText("已保存，下次识别生效。")

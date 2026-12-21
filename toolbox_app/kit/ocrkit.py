@@ -26,6 +26,7 @@ from toolbox_app.natives import win_no_console
 from toolbox_app.storage import cache_root
 from toolbox_app.kit.updatekit import fetch_version_data, validate_update_url
 from toolbox_app.kit.netkit import https_context
+from toolbox_app.kit import llmkit
 
 OCR_ENGINE_MODES = ("system", "rapidocr", "llm")
 OCR_ENGINE_LABELS = {"system": "系统 OCR", "rapidocr": "本地 RapidOCR", "llm": "大模型"}
@@ -676,14 +677,14 @@ def ocr_mode_hint(mode, settings=None):
         return ("本地离线引擎尚未下载，无法识别。请打开「设置 → 文字识别」点「下载引擎」下载后再试"
                 "（识别过程不会自动下载）。")
     if mode == "llm" and not ocr_llm_ready(settings):
-        return ("大模型识别尚未配置完整，无法识别。请打开「设置 → 文字识别」填写接口地址、"
-                "API Key 与模型后保存。")
+        return ("大模型识别尚未配置完整，无法识别。请打开「配置 → 大模型」填写接口地址、"
+                "API Key 与模型后保存（文字识别和翻译共用这份配置）。")
     return ""
 
 
-def run_ocr(image, cancelled, register_process):
+def run_ocr(image, cancelled, register_process, settings=None):
     """按设置中选定的识别引擎执行，不降级、不下载、不改配置。"""
-    settings = load_ocr_settings()
+    settings = settings if settings is not None else load_ocr_settings()
     mode = settings.get("mode") or "system"
     hint = ocr_mode_hint(mode, settings)
     if hint:
@@ -707,6 +708,42 @@ def run_ocr(image, cancelled, register_process):
     return layout, "系统 OCR", error
 
 
+def run_translate_ocr(image, cancelled, register_process):
+    """翻译专用识别链路：本地 OCR 优先，最后才让大模型直接读图兜底。
+
+    顺序：设置里选中的本地引擎 → 另一个本地引擎（系统 OCR / RapidOCR 互为备份）
+    → 本地都没拿到文字时才发图给大模型。这样日常不花识别费，本地认不出再花钱。
+    """
+    settings = load_ocr_settings()
+    preferred = settings.get("mode") or "system"
+    local_order = ["rapidocr", "system"] if preferred == "rapidocr" else ["system", "rapidocr"]
+    problems = []
+    for mode in local_order:
+        probe = dict(settings, mode=mode)
+        hint = ocr_mode_hint(mode, probe)
+        if hint:
+            problems.append(hint)
+            continue
+        layout, label, error = run_ocr(image, cancelled, register_process, probe)
+        if cancelled.is_set():
+            return None, "", ""
+        if layout is not None and layout.get("lines"):
+            return layout, label, ""
+        problems.append(error or ("%s 未识别到文字" % label))
+        if layout is not None:
+            # 引擎跑通但确实没字（图片里没文字），本地到这里就够了，交给大模型再试一次
+            break
+    llm = dict(settings, mode="llm")
+    if not ocr_llm_ready(llm):
+        return None, "本地 OCR", (problems[-1] if problems else "未识别到文字")
+    layout, label, error = run_ocr(image, cancelled, register_process, llm)
+    if layout is not None and layout.get("lines"):
+        return layout, "大模型兜底 · " + (llm.get("model") or ""), ""
+    if cancelled.is_set():
+        return None, "", ""
+    return None, label, error or "未识别到文字"
+
+
 def _legacy_ocr_mode(data):
     """旧版只有 enabled（大模型）/ local_enabled（本地）两个开关，换算成一个引擎选择。"""
     fields = [str(data.get(name) or "").strip() for name in ("base_url", "api_key", "model")]
@@ -718,30 +755,34 @@ def _legacy_ocr_mode(data):
 
 
 def load_ocr_settings():
-    """读取文字识别配置；识别引擎由用户在设置里显式选择，缺省为系统 OCR。"""
+    """读取文字识别配置；识别引擎由用户在设置里显式选择，缺省为系统 OCR。
+
+    接口地址 / Key / 模型不再存在这里：大模型识别与翻译共用 llmkit 的公共配置，
+    这里只留一个 mode（外加给旧版本读的 base_url/api_key/model 空字段）。
+    """
     settings = dict(DEFAULT_OCR_SETTINGS)
     try:
         with open(OCR_SETTINGS_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return settings
+        data = {}
     if not isinstance(data, dict):
-        return settings
-    for key in ("base_url", "api_key", "model"):
-        value = data.get(key)
-        if isinstance(value, str):
-            settings[key] = value.strip()
+        data = {}
     mode = data.get("mode")
     settings["mode"] = mode if mode in OCR_ENGINE_MODES else _legacy_ocr_mode(data)
+    shared = llmkit.load_settings()
+    for key in ("base_url", "api_key", "model"):
+        settings[key] = (shared.get(key) or "").strip()
     return settings
 
 
 def save_ocr_settings(settings):
+    payload = {"mode": settings.get("mode") if settings.get("mode") in OCR_ENGINE_MODES else "system"}
     os.makedirs(os.path.dirname(OCR_SETTINGS_PATH), exist_ok=True)
     temporary = OCR_SETTINGS_PATH + ".tmp"
     try:
         with open(temporary, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
         os.replace(temporary, OCR_SETTINGS_PATH)
     finally:
         if os.path.exists(temporary):

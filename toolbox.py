@@ -142,6 +142,11 @@ from toolbox_app.kit.dnskit import (
     COMMON_DNS as DNS_PRESETS, apply_dns as dns_apply, flush_dns_cache as dns_flush_cache,
     list_dns as dns_list, reset_dns as dns_reset, valid_ipv4 as dns_valid_ipv4,
 )
+from toolbox_app.kit.translatekit import (
+    LANGUAGES as TRANSLATE_LANGUAGES, PROVIDERS_HINT as TRANSLATE_PROVIDERS_HINT,
+    TranslateError, load_settings as translate_load_settings, pick_target as translate_pick_target,
+    save_settings as translate_save_settings, translate as translate_text,
+)
 from toolbox_app.kit.ocrkit import (
     OCR_ENGINE_LABELS, rapidocr_available, rapidocr_version, ocr_runtime_root,
     ocr_runtime_abi_issue, ocr_runtime_site, ocr_runtime_mismatch, rapidocr_engine,
@@ -13474,6 +13479,280 @@ class ClipImageViewer(QDialog):
         super().keyPressEvent(event)
 
 
+class _TranslateWorker(QThread):
+    """调接口是网络 IO，扔后台线程，别让窗口卡住。"""
+
+    done = pyqtSignal(str, str)          # (译文, 错误信息)
+
+    def __init__(self, text, target, settings):
+        super().__init__()
+        self.text = text
+        self.target = target
+        self.settings = settings
+
+    def run(self):
+        try:
+            self.done.emit(translate_text(self.text, self.target, self.settings), "")
+        except TranslateError as exc:
+            self.done.emit("", str(exc))
+        except Exception as exc:                 # 网络、解析、编码兜底
+            self.done.emit("", "翻译失败：%s" % exc)
+
+
+class TranslateSettingsDialog(QDialog):
+    """接口地址 / 模型 / API Key。只存本机，不随任何请求外发。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("翻译设置")
+        self.setMinimumWidth(480)
+        self.settings = translate_load_settings()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 12)
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.base_edit = QLineEdit(self.settings.get("base_url", ""))
+        self.base_edit.setPlaceholderText("https://api.deepseek.com/v1")
+        self.base_edit.setStyleSheet(_lineedit_style())
+        self.model_edit = QLineEdit(self.settings.get("model", ""))
+        self.model_edit.setPlaceholderText("deepseek-chat")
+        self.model_edit.setStyleSheet(_lineedit_style())
+        self.key_edit = QLineEdit(self.settings.get("api_key", ""))
+        self.key_edit.setPlaceholderText("sk-...")
+        self.key_edit.setEchoMode(QLineEdit.Password)
+        self.key_edit.setStyleSheet(_lineedit_style())
+        self.timeout_spin = QSpinBox()
+        self.timeout_spin.setRange(5, 300)
+        self.timeout_spin.setSuffix(" 秒")
+        self.timeout_spin.setValue(int(self.settings.get("timeout") or 40))
+        form.addRow("接口地址", self.base_edit)
+        form.addRow("模型", self.model_edit)
+        form.addRow("API Key", self.key_edit)
+        form.addRow("超时", self.timeout_spin)
+        layout.addLayout(form)
+
+        hint = QLabel(TRANSLATE_PROVIDERS_HINT + "\n配置只保存在本机 ~/.personal_toolbox/translate_settings.json")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #80868B; font-size: 11px;")
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Save).setStyleSheet(_primary_btn())
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.button(QDialogButtonBox.Cancel).setStyleSheet(_secondary_btn())
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def save(self):
+        data = {"base_url": self.base_edit.text().strip(),
+                "model": self.model_edit.text().strip(),
+                "api_key": self.key_edit.text().strip(),
+                "target": self.settings.get("target") or "自动",
+                "timeout": self.timeout_spin.value()}
+        if not data["base_url"] or not data["model"]:
+            QMessageBox.warning(self, "提示", "接口地址和模型不能为空", QMessageBox.Ok)
+            return
+        try:
+            self.settings = translate_save_settings(data)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存失败", str(exc), QMessageBox.Ok)
+            return
+        self.accept()
+
+
+class TranslateWindow(QMainWindow):
+    """翻译窗口：左边原文（可编辑），右边译文。
+
+    入口有三处：主界面「翻译」、剪贴板条目右键「翻译这条」、全局快捷键翻译当前剪贴板。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("翻译")
+        self.setGeometry(*tool_win_geometry())
+        self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
+        self._worker = None
+        self._settings = translate_load_settings()
+        self.init_ui()
+
+    def init_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(15, 15, 15, 10)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("翻成:"))
+        self.lang_combo = QComboBox()
+        self.lang_combo.addItems(TRANSLATE_LANGUAGES)
+        self.lang_combo.setMinimumHeight(26)
+        self.lang_combo.setFixedHeight(28)
+        self.lang_combo.setMinimumWidth(90)
+        target = self._settings.get("target") or "自动"
+        if target in TRANSLATE_LANGUAGES:
+            self.lang_combo.setCurrentText(target)
+        top.addWidget(self.lang_combo)
+        self.go_btn = QPushButton("翻译")
+        self.go_btn.setFixedSize(76, 28)
+        self.go_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.go_btn.setStyleSheet("""
+            QPushButton { color: #FFFFFF; background: #1A73E8; border: none; border-radius: 4px; font-size: 12px; }
+            QPushButton:hover { background: #1557B0; }
+            QPushButton:disabled { background: #B9C6DA; }
+        """)
+        self.go_btn.clicked.connect(self.translate_now)
+        top.addWidget(self.go_btn)
+        self.settings_btn = QPushButton("设置")
+        self.settings_btn.setFixedSize(56, 28)
+        self.settings_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.settings_btn.setStyleSheet(_secondary_btn())
+        self.settings_btn.clicked.connect(self.open_settings)
+        top.addWidget(self.settings_btn)
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet("color: #80868B; font-size: 11px;")
+        top.addWidget(self.status_label, 1)
+        layout.addLayout(top)
+
+        split = QSplitter(Qt.Horizontal)
+        self.source_edit = QPlainTextEdit()
+        self.source_edit.setPlaceholderText("粘贴或输入要翻译的内容，Ctrl+Enter 翻译")
+        self.source_edit.setStyleSheet(_plain_style() + """
+            QPlainTextEdit { font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+                font-size: 13px; background: #FFFFFF; }
+        """)
+        split.addWidget(self.source_edit)
+        self.result_edit = QPlainTextEdit()
+        self.result_edit.setReadOnly(True)
+        self.result_edit.setPlaceholderText("译文会显示在这里")
+        self.result_edit.setStyleSheet(_plain_style() + """
+            QPlainTextEdit { font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+                font-size: 13px; background: #FAFAFA; }
+        """)
+        split.addWidget(self.result_edit)
+        split.setSizes([340, 340])
+        layout.addWidget(split, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.hint_label = QLabel("DeepSeek / 豆包方舟 / OpenAI 兼容接口均可 · 剪贴板条目右键可翻译")
+        self.hint_label.setStyleSheet("color: #9AA0A6; font-size: 11px;")
+        self.hint_label.setWordWrap(True)
+        bottom.addWidget(self.hint_label, 1)
+        self.copy_btn = QPushButton("复制译文")
+        self.copy_btn.setFixedSize(90, 28)
+        self.copy_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.copy_btn.setStyleSheet(_secondary_btn())
+        self.copy_btn.clicked.connect(self.copy_result)
+        bottom.addWidget(self.copy_btn)
+        layout.addLayout(bottom)
+
+        action = QAction(self)
+        action.setShortcut(QKeySequence("Ctrl+Return"))
+        action.triggered.connect(self.translate_now)
+        self.addAction(action)
+
+    # ---------- 交互 ----------
+    def set_source(self, text, auto=False):
+        self.source_edit.setPlainText(text or "")
+        if not (text or "").strip():
+            return
+        target = translate_pick_target(text, "自动")
+        self.lang_combo.setCurrentText("自动")
+        self._status("检测到原文，准备翻成%s" % target)
+        if auto:
+            self.translate_now()
+
+    def _status(self, text, error=False):
+        self.status_label.setStyleSheet("color: %s; font-size: 11px;"
+                                        % ("#C5221F" if error else "#80868B"))
+        self.status_label.setText(text)
+
+    def translate_now(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        text = self.source_edit.toPlainText().strip()
+        if not text:
+            self._status("先输入或粘贴要翻译的内容", error=True)
+            return
+        settings = translate_load_settings()
+        self._settings = settings
+        if not (settings.get("api_key") or "").strip():
+            self._status("还没配置 API Key", error=True)
+            self.open_settings()
+            return
+        target = self.lang_combo.currentText()
+        if settings.get("target") != target:
+            settings = dict(settings, target=target)
+            try:
+                translate_save_settings(settings)
+            except OSError:
+                pass
+        self._status("翻译中…")
+        self.go_btn.setEnabled(False)
+        self.result_edit.setPlaceholderText("翻译中…")
+        self._worker = _TranslateWorker(text, target, settings)
+        self._worker.done.connect(self._on_translated)
+        self._worker.start()
+
+    def _on_translated(self, text, error):
+        self.go_btn.setEnabled(True)
+        if error:
+            self._status(error, error=True)
+            self.result_edit.setPlaceholderText("译文会显示在这里")
+            return
+        self.result_edit.setPlainText(text)
+        self._status("完成 · 已缓存，同样内容再翻不花钱")
+
+    def copy_result(self):
+        text = self.result_edit.toPlainText().strip()
+        if not text:
+            self._status("还没有译文", error=True)
+            return
+        QApplication.clipboard().setText(text)
+        self._status("译文已复制")
+
+    def open_settings(self):
+        dialog = TranslateSettingsDialog(self)
+        if dialog.exec_() == QDialog.Accepted:
+            self._settings = dialog.settings
+            self._status("设置已保存")
+
+
+_translate_window = None
+
+
+def _forget_translate_window(*_args):
+    global _translate_window
+    _translate_window = None
+
+
+def open_translate_window(text="", parent=None, auto=False):
+    """全局唯一的翻译窗口；带 text 时顺手填进原文框。"""
+    global _translate_window
+    window = _translate_window
+    if window is not None:
+        try:
+            window.windowTitle()
+        except RuntimeError:                # 底层 C++ 对象已经被销毁
+            window = None
+    if window is None:
+        window = TranslateWindow()
+        window.destroyed.connect(_forget_translate_window)
+        _translate_window = window
+    if text:
+        window.set_source(text, auto=auto)
+    window.show()
+    window.raise_()
+    window.activateWindow()
+    return window
+
+
 class ClipboardHistoryWindow(QMainWindow):
     """剪贴板：记录复制过的文字和图片，可搜索、预览、一键复制回去。
 
@@ -13553,6 +13832,8 @@ class ClipboardHistoryWindow(QMainWindow):
         """)
         self.list.currentRowChanged.connect(self.show_preview)
         self.list.itemDoubleClicked.connect(lambda _item: self.copy_selected())
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.show_context_menu)
         split.addWidget(self.list)
 
         right = QWidget()
@@ -13853,6 +14134,38 @@ class ClipboardHistoryWindow(QMainWindow):
             return
         if self.copy_entry(entry):
             self.info_label.setText("已复制到剪贴板 · 共 %d 条" % len(self.items))
+
+    def show_context_menu(self, pos):
+        """右键：复制 / 翻译这条 / 删除。"""
+        item = self.list.itemAt(pos)
+        entry = None
+        if item is not None:
+            self.list.setCurrentItem(item)
+            entry = self._selected_entry()
+        menu = QMenu(self)
+        copy_action = menu.addAction("复制到剪贴板")
+        translate_action = menu.addAction("翻译这条…")
+        menu.addSeparator()
+        delete_action = menu.addAction("删除这条")
+        if entry is None:
+            for action in (copy_action, translate_action, delete_action):
+                action.setEnabled(False)
+        elif entry.get("kind") == "image":
+            translate_action.setEnabled(False)
+            translate_action.setText("翻译这条…（图片不支持）")
+        chosen = menu.exec_(self.list.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is copy_action:
+            self.copy_selected()
+        elif chosen is translate_action:
+            text = self.entry_text(entry)
+            if text and text.strip():
+                open_translate_window(text, self, auto=True)
+            else:
+                self.info_label.setText("这条内容读不到了，无法翻译")
+        elif chosen is delete_action:
+            self.delete_selected()
 
     def copy_entry(self, entry, quiet=False):
         """把指定条目写回系统剪贴板；返回是否成功。quiet 时不弹提示框（快选面板用）。"""
@@ -14312,6 +14625,7 @@ TOOL_TIPS = {
     "进程管理": "功能：进程列表 · 按名称/PID/窗口标题搜索 · 按端口过滤 · 结束进程",
     "配置": "页签：环境变量 / 进程内变量 / Git 配置 / 镜像源 / SSH 密钥 / SSH 主机 / 显示开关",
     "JSON 格式化": "功能：多标签各自独立输入与结果 · 结果可折叠树 · 双击标签重命名 · 结果逐行右键复制 · 压缩 / 转义 / 中文符号转英文",
+    "翻译": "功能：原文/译文对照 · 目标语言可选（自动判断方向）· 剪贴板条目右键「翻译这条」· 全局快捷键翻剪贴板 · 结果可复制 · 接 DeepSeek / 豆包 / OpenAI 兼容接口，Key 只存本机",
     "数据格式": "页签：XML / JSON ↔ YAML · 格式化 · 校验 · 转换",
     "编解码": "页签：Base64 / URL / Unicode 转义",
     "加解密": "页签：JWT / AES / RSA / HMAC / 口令哈希 / 随机密钥",
@@ -14343,6 +14657,10 @@ PINYIN_MAP = {
     "jiantieban": ["剪贴板"],
     "jiantie": ["剪贴板"],
     "clipboard": ["剪贴板"],
+    "fanyi": ["翻译"],
+    "translate": ["翻译"],
+    "translation": ["翻译"],
+    "fanyifanyi": ["翻译"],
     "niantie": ["剪贴板"],
     "jincheng": ["进程管理"],
     "duankou": ["网络诊断"],
@@ -14947,6 +15265,7 @@ SHORTCUT_ACTIONS = {"clipboard_menu": "剪贴板快选",
                     "capture_copy": "截屏并自动复制",
                     "paste_image": "贴图", "toggle_pins": "隐藏 / 显示所有贴图",
                     "long_capture": "长截图",
+                    "translate_clip": "翻译剪贴板",
                     "rain": "文字雨", "lock": "模拟锁屏"}
 
 
@@ -14960,6 +15279,7 @@ def default_shortcuts():
             "capture": modifier + "S",
             "capture_copy": modifier + "Shift+S", "long_capture": modifier + "L",
             "paste_image": modifier + "P", "toggle_pins": modifier + "H",
+            "translate_clip": modifier + "T",
             "rain": modifier + "O", "lock": modifier + "K"}
 
 
@@ -17734,10 +18054,11 @@ class ToolboxWindow(QMainWindow):
             "哈希计算": self.show_hash
         })
 
-        self.create_section("文本与数据", ["JSON 格式化", "数据格式", "文本工具", "正则测试"], {
+        self.create_section("文本与数据", ["JSON 格式化", "数据格式", "文本工具", "翻译", "正则测试"], {
             "JSON 格式化": self.show_json_format,
             "数据格式": self.show_data_format,
             "文本工具": self.show_text_tool,
+            "翻译": self.show_translate,
             "正则测试": self.show_regex
         })
 
@@ -17958,6 +18279,10 @@ class ToolboxWindow(QMainWindow):
             self.show_clipboard_palette()
         elif action == "long_capture":
             self.show_long_shot()
+        elif action == "translate_clip":
+            self._add_to_history("翻译")
+            text = QApplication.clipboard().text()
+            open_translate_window(text or "", self, auto=bool(text and text.strip()))
         elif action in ("capture", "capture_copy", "paste_image", "toggle_pins"):
             self._add_to_history("截图")
             tool = self._get_screenshot_tool()
@@ -18519,6 +18844,12 @@ class ToolboxWindow(QMainWindow):
         self.clip_window.raise_()
         self.clip_window.activateWindow()
         self.clip_window.capture_now()
+
+    def show_translate(self):
+        """打开翻译窗口，剪贴板里有文字就先填进原文框（不自动翻译，省额度）。"""
+        text = QApplication.clipboard().text()
+        self._add_to_history("翻译")
+        open_translate_window(text or "", self, auto=False)
 
     def show_clipboard_palette(self):
         """全局快捷键：在鼠标位置弹出剪贴板快选（不激活应用），点一条即粘回刚才的地方。"""

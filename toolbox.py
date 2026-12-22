@@ -6601,6 +6601,10 @@ class LockScreenOverlay(QWidget):
         self._armed = False
         style = style or ("windows" if platform.system() == "Windows" else "macos")
         self._win_style = (style == "windows")
+        # 记住自己属于哪块屏幕：副屏被挪动或被系统改写过位置后，靠名字/原始矩形
+        # 还能找回来，不能靠「窗口中心落在哪」判断（窗口已经被挪走了就全错）
+        self._screen_name = screen.name()
+        self._screen_geo = QRect(screen.geometry())
         self.setGeometry(screen.geometry())
 
         self.unlock_btn = QPushButton("解锁" if self._win_style else "点击解锁", self)
@@ -6680,16 +6684,48 @@ class LockScreenOverlay(QWidget):
         self.update()
 
     # ---------- 画面 ----------
-    def _tick(self):
-        self.raise_()          # 别被别的窗口盖过去
-        if self._win_style:
+    def _own_screen(self):
+        """找回自己那块屏。屏幕重排后 QScreen 对象会换新的，所以先按名字认。"""
+        for candidate in QApplication.screens():
+            if self._screen_name and candidate.name() == self._screen_name:
+                return candidate
+        for candidate in QApplication.screens():
+            if QRect(candidate.geometry()) == self._screen_geo:
+                return candidate
+        return None
+
+    def _sync_screen_geometry(self):
+        """把窗口摆回屏幕的真实矩形。
+
+        副屏和主屏上下错开（副屏比主屏高出一截）时，Qt 给没有标题栏的顶层窗口
+        做初始几何校正 / Windows 重新摆放，都有可能把这个 1080 高的窗口从
+        y=-593 挪到 y=0，结果副屏上只盖住下半张。这里每 500ms 按 QScreen 现算一遍，
+        发现对不上就 setGeometry，再走 Win32 SetWindowPos 硬按到位。
+        """
+        screen = self._own_screen()
+        if screen is None:
+            return
+        target = QRect(screen.geometry())
+        if QRect(self.geometry()) != target:
+            self.setGeometry(target)
+        self._screen_geo = target
+        if platform.system() == "Windows":
             try:
                 import ctypes
-                # 任务栏也是 topmost，定期重申一次置顶，别被它压下去
-                ctypes.windll.user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0,
-                                                  0x0001 | 0x0002 | 0x0010)
+                # HWND_TOPMOST=-1，SWP_NOACTIVATE=0x0010
+                ctypes.windll.user32.SetWindowPos(
+                    int(self.winId()), -1, target.x(), target.y(),
+                    target.width(), target.height(), 0x0010)
             except Exception:
                 pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_screen_geometry()
+
+    def _tick(self):
+        self.raise_()          # 别被别的窗口盖过去
+        self._sync_screen_geometry()   # 位置被系统挪过就按回去（同时重申置顶）
         self.update()
 
     def resizeEvent(self, event):

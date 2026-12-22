@@ -6584,6 +6584,210 @@ def _raise_above_menubar(widget):
         pass
 
 
+def _win_set_window_pos(widget_or_hwnd, insert_after, x=0, y=0, w=0, h=0,
+                        flags=0x0001 | 0x0002 | 0x0010):
+    """Win32 SetWindowPos 的安全包装。
+
+    直接 `SetWindowPos(int(winId()), ...)` 会把 64 位句柄截成 32 位，调用静默失败
+    （返回 0、不报错），所以句柄和插入位置一律按 c_void_p 传。
+    insert_after 用 -1 = HWND_TOPMOST，-2 = HWND_NOTOPMOST。
+    默认 flags: SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE。
+    """
+    try:
+        import ctypes
+        hwnd = widget_or_hwnd if isinstance(widget_or_hwnd, int) else int(widget_or_hwnd.winId())
+        ok = ctypes.windll.user32.SetWindowPos(
+            ctypes.c_void_p(hwnd), ctypes.c_void_p(insert_after & 0xFFFFFFFFFFFFFFFF),
+            int(x), int(y), int(w), int(h), int(flags))
+        return bool(ok)
+    except Exception:
+        return False
+
+
+class _TitlePinBadge(QWidget):
+    """浮在窗口标题栏右侧的「钉住」按钮。
+
+    Windows 的原生标题栏塞不进 Qt 控件，所以这里用一个小工具窗口贴着宿主标题栏
+    右侧（三个系统按钮的左边）走，点一下把宿主钉在最前面。置顶直接改 Win32 的
+    WS_EX_TOPMOST，比 setWindowFlag 少一次隐藏再显示的闪动。
+    """
+
+    # 与系统按钮同尺寸：宽度 = 一个标题栏按钮宽，高度 = 整条标题栏高。
+    # 布局右侧再留 3px 安全边，保证不会盖到最小化按钮的点击区。
+    SAFE_GAP = 3
+
+    def __init__(self, host):
+        # 故意做成「无父窗口」的独立 topmost 小窗：一旦让它成为宿主的 owned window，
+        # 宿主就再也设不上 WS_EX_TOPMOST（SetWindowPos 返回成功、样式却不生效），
+        # 钉住功能直接失效。代价是得自己管显隐，所以只在宿主是活动窗口（或已钉住）时露脸。
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint
+                         | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        caption_h, per_btn = self._caption_size()
+        self.setFixedSize(per_btn, caption_h)
+        self.setToolTip("钉住窗口：始终显示在其他窗口前面")
+        self._host = host
+        self._pinned = False
+        self._hover = False
+        host.installEventFilter(self)
+        host.destroyed.connect(self._on_host_gone)
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._follow)
+        self._timer.start()
+
+    def _on_host_gone(self, *_):
+        self._host = None
+        self._timer.stop()
+        self.close()
+        self.deleteLater()
+
+    # ---------- 跟随标题栏 ----------
+    @staticmethod
+    def _caption_size():
+        """(标题栏高度, 单个系统按钮宽)，都按当前 DPI 现算。
+
+        系统按钮（最小化/最大化/关闭）在 100% DPI 下每个约 46px 宽，本机 125%
+        缩放实测每格 ~58px；SM_CXSIZE 给的 46 偏小，所以用 46×缩放 推宽度。
+        """
+        height, per_btn = 30, 46
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            try:
+                dpi = int(user32.GetDpiForSystem()) or 96
+            except Exception:
+                dpi = 96
+            per_btn = int(round(46 * dpi / 96.0))
+            try:
+                height = int(round(user32.GetSystemMetricsForDpi(4, dpi) or 30))  # SM_CYCAPTION
+            except Exception:
+                height = int(user32.GetSystemMetrics(4)) or 30
+        except Exception:
+            pass
+        return max(16, height), max(24, per_btn)
+
+    def _follow(self):
+        host = self._host
+        if host is None or not host.isVisible() or host.isMinimized():
+            if self.isVisible():
+                self.hide()
+            return
+        # 只有宿主在前台（或已经钉住）才露出来，避免别家窗口盖着宿主时徽标单独浮在外面
+        if not (self._pinned or host.isActiveWindow()):
+            if self.isVisible():
+                self.hide()
+            return
+        frame = host.frameGeometry()
+        title_h, per_btn = self._caption_size()
+        top = frame.top()
+        client_top = host.geometry().top()
+        # 整条标题栏（含顶部缩放边框）：与系统按钮的可点范围等高
+        w = per_btn
+        h = client_top - top if client_top - top >= 8 else title_h
+        if (self.width(), self.height()) != (w, h):
+            self.setFixedSize(w, h)
+        x = frame.right() + 1 - per_btn * 3 - self.SAFE_GAP - w
+        if self.pos() != QPoint(x, top):
+            self.move(x, top)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self._host and event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show,
+                                                  QEvent.Hide, QEvent.Close,
+                                                  QEvent.WindowStateChange,
+                                                  QEvent.WindowActivate,
+                                                  QEvent.WindowDeactivate):
+            self._follow()
+        return False
+
+    # ---------- 外观 ----------
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # 底和系统按钮一样铺满整格：悬停浅灰、钉住淡蓝，不做圆角小胶囊
+        if self._hover or self._pinned:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(26, 115, 232, 28) if self._pinned else QColor(0, 0, 0, 22))
+            painter.drawRect(self.rect())
+        color = QColor("#1A73E8") if self._pinned else QColor("#5A6675")
+        # 图钉本身是斜的、重心偏上，整格居中后再压 1px 才能和系统图标视觉齐平
+        painter.translate(self.width() / 2.0, self.height() / 2.0 + 1.0)
+        painter.rotate(-45)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        # 帽 → 身 → 针，三笔画图钉
+        painter.drawRoundedRect(QRectF(-5.6, -7.2, 11.2, 4.2), 1.6, 1.6)
+        painter.drawPolygon(QPolygonF([QPointF(-3.5, -2.9), QPointF(3.5, -2.9),
+                                       QPointF(1.8, 2.2), QPointF(-1.8, 2.2)]))
+        painter.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(QPointF(0, 2.2), QPointF(0, 7.4))
+
+    # ---------- 交互 ----------
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._toggle()
+            event.accept()
+
+    def _toggle(self):
+        self._pinned = not self._pinned
+        applied = _win_set_window_pos(self._host, -1 if self._pinned else -2)
+        if not applied:
+            self._host.setWindowFlag(Qt.WindowStaysOnTopHint, self._pinned)
+            self._host.show()
+        self.setToolTip("取消钉住" if self._pinned else "钉住窗口：始终显示在其他窗口前面")
+        self.update()
+        self._follow()
+
+
+class _PinBadgeInstaller(QObject):
+    """给所有工具窗口（QMainWindow）自动挂标题栏「钉住」按钮。
+
+    挂在 app 上收 Show 事件，省得几十个窗口类一个个改；主窗口用 skip() 排除。
+    """
+
+    def __init__(self, app):
+        super().__init__(app)
+        self._skipped = []
+
+    def skip(self, *windows):
+        for win in windows:
+            if win is not None and win not in self._skipped:
+                self._skipped.append(win)
+
+    def attach(self, win):
+        if not isinstance(win, QMainWindow):
+            return
+        if win in self._skipped or getattr(win, "_pin_badge", None) is not None:
+            return
+        try:
+            badge = _TitlePinBadge(win)
+            win._pin_badge = badge
+            badge._follow()
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show:
+            # 必须等 Show 处理完再挂：在 Show 事件里创建 Qt.Tool 子窗口，宿主之后
+            # 再也设不上 WS_EX_TOPMOST（SetWindowPos 返回成功但样式不生效），钉住就失效。
+            QTimer.singleShot(0, lambda w=obj: self.attach(w))
+        return False
+
+
 class LockScreenOverlay(QWidget):
     """一块屏幕上的模拟锁屏：全屏置顶、吞掉键鼠，点两下才回到桌面。
 
@@ -6710,14 +6914,9 @@ class LockScreenOverlay(QWidget):
             self.setGeometry(target)
         self._screen_geo = target
         if platform.system() == "Windows":
-            try:
-                import ctypes
-                # HWND_TOPMOST=-1，SWP_NOACTIVATE=0x0010
-                ctypes.windll.user32.SetWindowPos(
-                    int(self.winId()), -1, target.x(), target.y(),
-                    target.width(), target.height(), 0x0010)
-            except Exception:
-                pass
+            # HWND_TOPMOST=-1，SWP_NOACTIVATE=0x0010
+            _win_set_window_pos(self, -1, target.x(), target.y(),
+                                target.width(), target.height(), 0x0010)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -21079,6 +21278,11 @@ if __name__ == "__main__":
         # 物理 Ctrl+A 在 mac 上默认不全选，补一层映射（Cmd+A 照旧可用）
         select_all_filter = _SelectAllFilter(app)
         app.installEventFilter(select_all_filter)
+        # 每个工具窗口标题栏右侧自动挂「钉住」按钮（原生标题栏塞不进控件，浮一个贴上去）
+        pin_badge_installer = None
+        if platform.system() == "Windows":
+            pin_badge_installer = _PinBadgeInstaller(app)
+            app.installEventFilter(pin_badge_installer)
         # 有托盘时隐藏主窗口不应退出程序（由托盘"退出"显式结束）
         app.setQuitOnLastWindowClosed(not QSystemTrayIcon.isSystemTrayAvailable())
         if cleanup_stale_awake():
@@ -21089,6 +21293,8 @@ if __name__ == "__main__":
             pass
         atexit.register(cleanup_stale_awake)   # 锁屏状态被关掉时也把 caffeinate 收走
         window = ToolboxWindow()
+        if pin_badge_installer is not None:
+            pin_badge_installer.skip(window)   # 主窗口自己不需要钉住
         window.show()
         write_startup_log("界面已显示")
         if sys.platform == "darwin":

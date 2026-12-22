@@ -48,7 +48,7 @@ from toolbox_app.bootstrap import preload_windows_runtime
 preload_windows_runtime()
 
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QStyleOptionViewItem,
-                              QHBoxLayout, QLabel, QPushButton, QFrame,
+                              QHBoxLayout, QLabel, QPushButton, QFrame, QToolTip,
                               QScrollArea, QMessageBox, QLineEdit,
                               QGraphicsDropShadowEffect, QTextEdit, QSplitter,
                               QPlainTextEdit, QComboBox, QCheckBox, QStackedWidget,
@@ -64,7 +64,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QS
                               QTableWidget, QTableWidgetItem,
                               QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
                               QToolButton)
-from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QThread, QObject, pyqtSignal, QTimer, QUrl, QLockFile, QDate, QDateTime, QTime, QAbstractNativeEventFilter, QEvent, QSize, QStandardPaths, QPropertyAnimation, QEasingCurve
+from PyQt5.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QThread, QObject, pyqtSignal, QTimer, QUrl, QLockFile, QDate, QDateTime, QTime, QAbstractNativeEventFilter, QEvent, QSize, QStandardPaths, QPropertyAnimation, QEasingCurve, QMimeData, QByteArray
 from PyQt5.QtGui import (QFont, QCursor, QTextCursor, QColor, QPen, QPixmap, QPainter, QIcon,
                          QTextLayout, QTextOption,
                          QImage, QLinearGradient, QRadialGradient, QBrush, QDesktopServices, QPalette,
@@ -13774,6 +13774,7 @@ class TranslateWindow(QMainWindow):
         self.setGeometry(*tool_win_geometry())
         self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
         self._worker = None
+        self._discard_pending = False
         self._settings = translate_load_settings()
         self.init_ui()
 
@@ -13812,6 +13813,13 @@ class TranslateWindow(QMainWindow):
         self.settings_btn.setStyleSheet(_secondary_btn())
         self.settings_btn.clicked.connect(self.open_settings)
         top.addWidget(self.settings_btn)
+        self.clear_btn = QPushButton("清空")
+        self.clear_btn.setFixedSize(56, 28)
+        self.clear_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        self.clear_btn.setStyleSheet(_secondary_btn())
+        self.clear_btn.setToolTip("清空原文和译文，方便换一段内容")
+        self.clear_btn.clicked.connect(self.clear_all)
+        top.addWidget(self.clear_btn)
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: #80868B; font-size: 11px;")
         top.addWidget(self.status_label, 1)
@@ -13900,6 +13908,9 @@ class TranslateWindow(QMainWindow):
 
     def _on_translated(self, text, error):
         self.go_btn.setEnabled(True)
+        if getattr(self, "_discard_pending", False):
+            self._discard_pending = False
+            return
         if error:
             self._status(error, error=True)
             self.result_edit.setPlaceholderText("译文会显示在这里")
@@ -13914,6 +13925,16 @@ class TranslateWindow(QMainWindow):
             return
         QApplication.clipboard().setText(text)
         self._status("译文已复制")
+
+    def clear_all(self):
+        """清空原文和译文；翻译还没回来时把结果丢掉，免得清空后又自己冒出来。"""
+        self._discard_pending = self._worker is not None and self._worker.isRunning()
+        self.source_edit.clear()
+        self.result_edit.setPlainText("")
+        self.result_edit.setPlaceholderText("译文会显示在这里")
+        self.go_btn.setEnabled(True)
+        self._status("已清空")
+        self.source_edit.setFocus()
 
     def open_settings(self):
         dialog = TranslateSettingsDialog(self)
@@ -13946,6 +13967,72 @@ def open_translate_window(text="", parent=None, auto=False):
     if text:
         window.set_source(text, auto=auto)
     window.show()
+    window.raise_()
+    window.activateWindow()
+    return window
+
+
+def _win_key(vk, up=False):
+    """按下 / 松开一个虚拟键（只用于模拟一次 Ctrl+C）。"""
+    ctypes.windll.user32.keybd_event(vk, 0, 2 if up else 0, 0)
+
+
+def grab_selected_text(timeout=1.0):
+    """抓当前应用的选中文字，且不占用你的剪贴板。
+
+    做法：先把剪贴板内容整份备份 → 模拟一次 Ctrl+C → 读到文字后立刻把原内容放回去。
+    返回 (text, error)；text 为空时 error 是要提示给用户的原因。
+    """
+    if platform.system() != "Windows":
+        return "", "「翻译选中文字」目前只支持 Windows；mac 可以先复制再按翻译剪贴板的快捷键"
+    clipboard = QApplication.clipboard()
+    mime = clipboard.mimeData()
+    saved = {}
+    if mime is not None:
+        for fmt in mime.formats():
+            saved[fmt] = QByteArray(mime.data(fmt))
+    mark = clipboard_sequence()
+    # 触发快捷键时 Alt / Shift / Win 还按着，不松开的话目标应用收到的是 Ctrl+Alt+C
+    for vk in (0x12, 0x10, 0x5B, 0x5C):
+        _win_key(vk, up=True)
+    time.sleep(0.04)
+    _win_key(0xA2)          # 左 Ctrl 按下（物理上还按着，这里只是保证状态一致）
+    _win_key(0x43)          # C
+    _win_key(0x43, up=True)
+    _win_key(0xA2, up=True)
+    text = ""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        seq = clipboard_sequence()
+        if seq is not None and seq != mark:
+            current = clipboard.mimeData()
+            if current is not None and current.hasText():
+                text = current.text()
+            break
+        time.sleep(0.02)
+    if saved:                                   # 把剪贴板原样还原（文字、图片、富文本格式都带上）
+        restore = QMimeData()
+        for fmt, payload in saved.items():
+            restore.setData(fmt, payload)
+        clipboard.setMimeData(restore)
+    if not (text or "").strip():
+        return "", "没抓到选中的文字（这个应用可能不支持模拟复制）"
+    return text, ""
+
+
+def _translate_popup(text, parent=None):
+    """翻译窗口贴着鼠标弹出，不挡右键菜单也不跑到屏幕外。"""
+    window = open_translate_window(text, parent, auto=True)
+    cursor = QCursor.pos()
+    screen = QApplication.screenAt(cursor) or QApplication.primaryScreen()
+    area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+    width = min(window.width() or 720, area.width() - 40)
+    height = min(window.height() or 480, area.height() - 40)
+    x = min(max(area.left() + 12, cursor.x() + 16), area.right() - width - 12)
+    y = min(max(area.top() + 12, cursor.y() + 16), area.bottom() - height - 12)
+    window.resize(width, height)
+    window.move(x, y)
     window.raise_()
     window.activateWindow()
     return window
@@ -13985,6 +14072,8 @@ class ClipboardHistoryWindow(QMainWindow):
         self.refresh_list()
         QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
         self._last_seq = clipboard_sequence()
+        # 「翻译选中文字」会临时借一次剪贴板，期间不要把它记进历史
+        self._suppress_until = 0.0
         # macOS 上别的程序复制不会发 dataChanged，所以再按变更序号轻量轮询
         self._poll = QTimer(self)
         self._poll.setInterval(600)
@@ -14099,13 +14188,16 @@ class ClipboardHistoryWindow(QMainWindow):
         self.image_view.setPixmap(pix)
 
     # ---------- 记录 ----------
+    def _suppressed(self):
+        return time.monotonic() < self._suppress_until
+
     def _on_clipboard_changed(self):
-        if self._capturing:
+        if self._capturing or self._suppressed():
             return
         self.capture_now()
 
     def _poll_sequence(self):
-        if self._capturing or self.pause_box.isChecked():
+        if self._capturing or self.pause_box.isChecked() or self._suppressed():
             return
         seq = clipboard_sequence()
         if seq is None or seq == self._last_seq:
@@ -14115,7 +14207,7 @@ class ClipboardHistoryWindow(QMainWindow):
 
     def capture_now(self):
         """读一次当前剪贴板，是图片或文字就记一条（重复内容会跳过）。"""
-        if self.pause_box.isChecked():
+        if self.pause_box.isChecked() or self._suppressed():
             return
         cb = QApplication.clipboard()
         data = cb.mimeData()
@@ -15463,7 +15555,7 @@ SHORTCUT_ACTIONS = {"clipboard_menu": "剪贴板快选",
                     "capture_copy": "截屏并自动复制",
                     "paste_image": "贴图", "toggle_pins": "隐藏 / 显示所有贴图",
                     "long_capture": "长截图",
-                    "translate_clip": "翻译剪贴板",
+                    "translate_clip": "翻译（选中文字 / 剪贴板）",
                     "rain": "文字雨", "lock": "模拟锁屏"}
 
 
@@ -15473,11 +15565,12 @@ def default_shortcuts():
     # 所以「⌘⇧V」要写成 Ctrl+Shift+V（Windows 上也正好是 Ctrl+Shift+V）。
     paste_modifier = "Ctrl+Shift+"
     # 剪贴板快选占 ⌘⇧V / Ctrl+Shift+V（跟系统「粘贴」只差一个 Shift，好按也好记）
+    # 翻译占 ⌘⌥P / Ctrl+Alt+P；贴图原来也是这个键，挪到 Y 让位
     return {"clipboard_menu": paste_modifier + "V",
             "capture": modifier + "S",
             "capture_copy": modifier + "Shift+S", "long_capture": modifier + "L",
-            "paste_image": modifier + "P", "toggle_pins": modifier + "H",
-            "translate_clip": modifier + "T",
+            "paste_image": modifier + "Y", "toggle_pins": modifier + "H",
+            "translate_clip": modifier + "P",
             "rain": modifier + "O", "lock": modifier + "K"}
 
 
@@ -15551,10 +15644,19 @@ def load_shortcuts():
     old_defaults = ("Meta+Alt+V", "Ctrl+Alt+V", "Meta+Shift+V")
     if result.get("clipboard_menu") in old_defaults:
         result["clipboard_menu"] = "Ctrl+Shift+V"
-    # 老配置里「贴图」存的还是旧的默认 ⌘⌥V，会和剪贴板快选撞车：把贴图挪到 P
+    # 「贴图」老默认 ⌘⌥V，会和剪贴板快选撞车：把贴图挪到 P
     if result.get("clipboard_menu") and result.get("paste_image") == result.get("clipboard_menu"):
         modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"
         result["paste_image"] = modifier + "P"
+    # 「翻译」默认键从 ⌘⌥T / Ctrl+Alt+T 改成 P：配置里还是旧默认值的自动跟随，改过的保持
+    if result.get("translate_clip") in ("Meta+Alt+T", "Ctrl+Alt+T"):
+        modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"
+        result["translate_clip"] = modifier + "P"
+    # 翻译占了 P，贴图要是还停在默认的 P 就让到 Y（自己改过的不动）
+    modifier = "Meta+Alt+" if platform.system() == "Darwin" else "Ctrl+Alt+"
+    if result.get("translate_clip") == result.get("paste_image"):
+        if result.get("paste_image") == modifier + "P":
+            result["paste_image"] = modifier + "Y"
     return result
 
 
@@ -17116,7 +17218,9 @@ class SettingsWindow(QMainWindow):
                         "capture_copy": "框选完成后直接复制，不弹出预览",
                         "long_capture": "框选区域后自动滚动，逐帧拼接成一张长图",
                         "paste_image": "把剪贴板中的图片固定到桌面",
-                        "toggle_pins": "统一隐藏或显示全部桌面贴图"}
+                        "toggle_pins": "统一隐藏或显示全部桌面贴图",
+                        "translate_clip": "选中了文字就翻译选中的（不复制、抓完立刻还原剪贴板），"
+                                          "没选中就翻译剪贴板里的内容"}
         for action, name in SHORTCUT_ACTIONS.items():
             card = QFrame()
             card.setObjectName("shortcutCard")
@@ -18655,9 +18759,7 @@ class ToolboxWindow(QMainWindow):
         elif action == "long_capture":
             self.show_long_shot()
         elif action == "translate_clip":
-            self._add_to_history("翻译")
-            text = QApplication.clipboard().text()
-            open_translate_window(text or "", self, auto=bool(text and text.strip()))
+            self.translate_selection_or_clipboard()
         elif action in ("capture", "capture_copy", "paste_image", "toggle_pins"):
             self._add_to_history("截图")
             tool = self._get_screenshot_tool()
@@ -19219,6 +19321,22 @@ class ToolboxWindow(QMainWindow):
         self.clip_window.raise_()
         self.clip_window.activateWindow()
         self.clip_window.capture_now()
+
+    def translate_selection_or_clipboard(self):
+        """一个快捷键搞定两种情况：有选中文字就翻选中的，没选中就翻剪贴板。
+
+        抓选中文字时只临时借一下剪贴板，读完立刻还原（剪贴板历史也不会记录这次借用）。
+        """
+        if self.clip_window is not None:
+            self.clip_window._suppress_until = time.monotonic() + 3.0
+        text, _error = grab_selected_text(timeout=0.7)
+        self._add_to_history("翻译")
+        if text:
+            _translate_popup(text, self)
+            return
+        clipboard_text = QApplication.clipboard().text()
+        open_translate_window(clipboard_text or "", self,
+                              auto=bool(clipboard_text and clipboard_text.strip()))
 
     def show_translate(self):
         """打开翻译窗口，剪贴板里有文字就先填进原文框（不自动翻译，省额度）。"""
